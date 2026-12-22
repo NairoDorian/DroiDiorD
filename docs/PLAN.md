@@ -388,3 +388,18 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - Checked on the Android 15 emulator: version 3 updated itself to 4, and the tile was added. Text with an
   apostrophe went PC to phone with `clip`. `cmd statusbar click-tile` then brought it back to the PC
   clipboard. Not checked: a finger tap on the tile on a real phone, and Samsung One UI.
+
+## Progress 2026-12-22 (companion version 5: media cover)
+- The companion's receiver has a `media` command (`Media.java`). It reads the active media sessions
+  through its notification access: the playing one, else the first with a title. It answers with the
+  same fields as `media::MediaSession`. Titles keep their commas; the `dumpsys` reader splits them.
+- The cover (the description's icon bitmap) is scaled to at most 256 px and saved as
+  `files/art/<hash>.png`. The name comes from a 16×16 thumbnail of its pixels, so the PC copies each
+  cover once. The PC keeps it in `<data>/art/<serial>/` and drops older covers.
+- The feed asks the companion first wherever it was seen, and falls back to `dumpsys`. The Media card
+  shows the cover in place of the app badge.
+- `paths::device_dir` now names per-device cache folders (icons, art).
+- Checked on the Android 15 emulator with a Chrome page that sets `navigator.mediaSession` metadata
+  and artwork. Version 4 updated to 5, the card showed the cover, "Hello, World" and "The Band".
+  Not checked: covers given only as a URI (`METADATA_KEY_ART_URI`), which the companion does not load,
+  and real music apps.

@@ -15,11 +15,11 @@ import org.json.JSONObject;
 /**
  * The PC's entry point, called over adb:
  *
- * <pre>am broadcast -f 32 -n PACKAGE/.Commands -a list|dismiss|action|reply|clip [--es key K] [--ei index I] [--es text T]</pre>
+ * <pre>am broadcast -f 32 -n PACKAGE/.Commands -a list|media|dismiss|action|reply|clip [--es key K] [--ei index I] [--es text T]</pre>
  *
  * The manifest guards it with {@code android.permission.DUMP}, which the adb shell holds and apps cannot get,
  * so other apps on the phone cannot read notifications through it. The answer is the broadcast result:
- * code 1 and the data (JSON for {@code list}), or code 0 and an error message.
+ * code 1 and the data (JSON for {@code list} and {@code media}), or code 0 and an error message.
  */
 public final class Commands extends BroadcastReceiver {
     @Override
@@ -46,6 +46,9 @@ public final class Commands extends BroadcastReceiver {
         String command = String.valueOf(intent.getAction());
         if (command.equals("list")) {
             return list(listener);
+        }
+        if (command.equals("media")) {
+            return Media.now(context);
         }
         String key = intent.getStringExtra("key");
         StatusBarNotification[] found = listener.getActiveNotifications(new String[] {key});

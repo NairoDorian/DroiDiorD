@@ -1,20 +1,22 @@
 //! The optional companion app: tier 2 of the phone integration (source in `android/companion`, built by
 //! `cargo xtask companion`). Installed from the PC only when the user asks. With notification access, which
 //! the PC grants over adb with no tap on the phone, it dismisses notifications, presses their buttons and
-//! sends replies: things plain adb cannot do. Calls go through `am broadcast` to a receiver that only the
+//! sends replies: things plain adb cannot do; it also hands over the cover of what plays. Calls go through `am broadcast` to a receiver that only the
 //! adb shell may call (`android.permission.DUMP`), so no other app can use it. Changes are pushed back
 //! over an abstract socket that only the adb shell may connect to ([`watch`]); it carries no data.
 
 use crate::device::{adb_checked, run_shell};
 use crate::error::{Error, Result};
 use crate::files::sh_quote;
+use crate::media::MediaSession;
 use crate::notifications::PhoneNotification;
 use crate::{Core, CoreEvent};
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 const APK: &[u8] = include_bytes!("../assets/companion.apk");
 /// The APK's version code. Bump it with every change to `android/companion`; older installs are replaced.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 pub const PACKAGE: &str = "deskhelper.companion";
 /// Where the companion's "Send to PC" leaves files (`Share.java`); the adb shell may read and delete there.
 const SHARED: &str = "/sdcard/Android/data/deskhelper.companion/files/shared/";
@@ -181,6 +183,62 @@ fn shared_paths(list: &str) -> Vec<&str> {
     paths
 }
 
+/// What the phone plays: from the companion when `try_companion` and it answers (whole titles, the cover),
+/// else from `dumpsys` ([`crate::media::now_playing`]).
+pub async fn now_playing(serial: &str, try_companion: bool) -> Result<Option<MediaSession>> {
+    if try_companion && let Ok(playing) = media(serial).await {
+        return Ok(playing);
+    }
+    crate::media::now_playing(serial).await
+}
+
+/// The companion's `media` answer: a [`MediaSession`] plus where its cover is on the phone (`Media.java`).
+#[derive(Debug, Deserialize)]
+struct Playing {
+    #[serde(flatten)]
+    session: MediaSession,
+    #[serde(default)]
+    art: String,
+}
+
+async fn media(serial: &str) -> Result<Option<MediaSession>> {
+    let Some(Playing { mut session, art }) = serde_json::from_str(&call(serial, "media", "").await?)? else {
+        return Ok(None);
+    };
+    // A cover that fails to copy is not worth an error: the app's icon stands in.
+    if let Some(name) = art_name(&art) {
+        session.art = fetch_art(serial, &art, name).await.ok();
+    }
+    Ok(Some(session))
+}
+
+/// The cover's file name: hex digits (from its pixels) and `.png`, so it is safe as a local name.
+fn art_name(remote: &str) -> Option<&str> {
+    let name = remote.rsplit('/').next()?;
+    let hash = name.strip_suffix(".png")?;
+    (!hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(name)
+}
+
+/// Copies a cover into the device's art cache unless it is there, dropping the older covers.
+async fn fetch_art(serial: &str, remote: &str, name: &str) -> Result<PathBuf> {
+    let dir = crate::paths::device_dir("art", serial);
+    let local = dir.join(name);
+    if tokio::fs::try_exists(&local).await? {
+        return Ok(local);
+    }
+    tokio::fs::create_dir_all(&dir).await?;
+    let part = dir.join(format!("{name}.part"));
+    adb_checked(serial, &["pull", remote, &part.to_string_lossy()]).await?;
+    let mut old = tokio::fs::read_dir(&dir).await?;
+    while let Some(entry) = old.next_entry().await? {
+        if entry.path().extension().is_some_and(|e| e == "png") {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+    tokio::fs::rename(&part, &local).await?;
+    Ok(local)
+}
+
 pub async fn dismiss(serial: &str, key: &str) -> Result<()> {
     call(serial, "dismiss", &format!(" --es key {}", sh_quote(key))).await.map(drop)
 }
@@ -241,6 +299,20 @@ mod tests {
         );
         let want = [format!("{SHARED}1766400000100/.text"), format!("{SHARED}1766400000200/photo.jpg")];
         assert_eq!(shared_paths(&list), want);
+    }
+
+    #[test]
+    fn reads_what_the_companion_plays() {
+        let json = r#"{"package":"com.music","active":true,"state":"PLAYING","title":"Hello, World",
+            "artist":"The Band","art":"/storage/emulated/0/Android/data/deskhelper.companion/files/art/1a2b.png"}"#;
+        let playing: Option<Playing> = serde_json::from_str(json).unwrap();
+        let Playing { session, art } = playing.unwrap();
+        assert_eq!((session.title.as_str(), session.state.as_str()), ("Hello, World", "PLAYING"));
+        assert_eq!(art_name(&art), Some("1a2b.png"));
+        assert!(serde_json::from_str::<Option<Playing>>("null").unwrap().is_none());
+        for bad in ["", "/x/.png", "/x/..\\..\\evil.png", "/x/cover.jpg", "/x/1a2b.png/"] {
+            assert_eq!(art_name(bad), None, "{bad}");
+        }
     }
 
     #[test]

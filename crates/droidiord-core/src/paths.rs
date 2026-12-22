@@ -59,6 +59,14 @@ pub fn logs_dir() -> PathBuf {
     dir
 }
 
+/// A per-device cache folder inside [`data_dir`] (`<data>/<kind>/<serial>`); not created here.
+pub fn device_dir(kind: &str, serial: &str) -> PathBuf {
+    // Wireless serials are `ip:port`; `:` is not allowed in Windows file names.
+    let safe: String =
+        serial.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+    data_dir().join(kind).join(safe)
+}
+
 pub fn crash_log_path() -> PathBuf {
     data_dir().join("crash.log")
 }

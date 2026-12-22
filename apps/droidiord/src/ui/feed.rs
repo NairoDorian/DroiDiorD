@@ -53,7 +53,10 @@ pub struct PhoneFeed {
 
 impl DroidApp {
     pub fn refresh_phone_feed(&mut self, serial: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.phone_feed.entry(serial.to_string()).or_default().fetched = Some(Instant::now());
+        let feed = self.phone_feed.entry(serial.to_string()).or_default();
+        feed.fetched = Some(Instant::now());
+        // Ask the companion for the media only where it was seen (or not looked for yet).
+        let try_companion = !feed.loaded || feed.companion != Companion::Absent;
         let target = serial.to_string();
         let key = serial.to_string();
         self.run(
@@ -62,7 +65,7 @@ impl DroidApp {
             async move {
                 tokio::join!(
                     companion::read_notifications(&target),
-                    droidiord_core::media::now_playing(&target),
+                    companion::now_playing(&target, try_companion),
                     quick::read(&target)
                 )
             },
@@ -379,10 +382,16 @@ impl DroidApp {
         let title = if media.title.is_empty() { label.clone() } else { media.title.clone() };
         let subtitle = if media.artist.is_empty() { label.clone() } else { media.artist.clone() };
         let state = if media.is_playing() { "Playing" } else { "Paused" };
+        let cover = match &media.art {
+            Some(path) => {
+                gpui_kit::img(path.clone()).flex_none().w(px(44.0)).h(px(44.0)).rounded(px(6.0)).into_any_element()
+            }
+            None => self.badge(&media.package, &label, 28.0),
+        };
         Some(
             h_flex()
                 .gap_2()
-                .child(self.badge(&media.package, &label, 28.0))
+                .child(cover)
                 .child(
                     v_flex()
                         .flex_1()

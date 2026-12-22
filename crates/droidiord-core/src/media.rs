@@ -2,6 +2,7 @@
 //! needed. Play/pause/next go through media key events (`device::send_keyevent`).
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 use crate::error::Result;
 
@@ -15,6 +16,9 @@ pub struct MediaSession {
     pub title: String,
     /// The description's subtitle (usually the artist).
     pub artist: String,
+    /// The cover, copied to the PC; only the companion app can read it (`companion::now_playing`).
+    #[serde(skip)]
+    pub art: Option<PathBuf>,
 }
 
 impl MediaSession {

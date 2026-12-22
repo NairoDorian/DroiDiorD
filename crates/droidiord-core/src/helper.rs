@@ -18,10 +18,7 @@ fn remote(name: &str) -> String {
 
 /// Where a device's app icons are cached on the PC (`<data>/icons/<serial>`).
 pub fn icons_dir(serial: &str) -> PathBuf {
-    // Wireless serials are `ip:port`; `:` is not allowed in Windows file names.
-    let safe: String =
-        serial.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
-    crate::paths::data_dir().join("icons").join(safe)
+    crate::paths::device_dir("icons", serial)
 }
 
 /// The icons cached for a device, by package.
