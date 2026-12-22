@@ -1,6 +1,8 @@
 package deskhelper.companion;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
@@ -23,13 +25,23 @@ import java.util.List;
  * {@code Android/data/deskhelper.companion/files/shared/<time>/}, then tells the PC over the
  * {@link Listener} socket with the line {@code shared}. The PC pulls the files into its Downloads
  * folder and deletes them here; shared text arrives as the file {@code .text}, which the PC puts on
- * its clipboard. If no PC listens, the files wait until one connects.
+ * its clipboard. If no PC listens, the files wait until one connects. Started with {@link #CLIPBOARD}
+ * (by {@link ClipTile}), it sends the phone's clipboard text the same way.
  */
 public final class Share extends Activity {
+    /** Sends the phone's clipboard as shared text ({@link ClipTile}). */
+    static final String CLIPBOARD = "deskhelper.companion.CLIPBOARD";
+
+    private boolean started;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         Intent intent = getIntent();
+        if (CLIPBOARD.equals(intent.getAction())) {
+            // Android 10+ lets an app read the clipboard only while it has focus: wait for it.
+            return;
+        }
         List<Uri> uris = new ArrayList<>();
         if (Intent.ACTION_SEND.equals(intent.getAction())) {
             Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
@@ -42,7 +54,23 @@ public final class Share extends Activity {
                 uris.addAll(list);
             }
         }
-        CharSequence text = uris.isEmpty() ? intent.getCharSequenceExtra(Intent.EXTRA_TEXT) : null;
+        send(uris, uris.isEmpty() ? intent.getCharSequenceExtra(Intent.EXTRA_TEXT) : null);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused || started || !CLIPBOARD.equals(getIntent().getAction())) {
+            return;
+        }
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+        CharSequence text = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).coerceToText(this);
+        send(new ArrayList<>(), text == null || text.length() == 0 ? null : text);
+    }
+
+    private void send(List<Uri> uris, CharSequence text) {
+        started = true;
         File dir = new File(getExternalFilesDir(null), "shared/" + System.currentTimeMillis());
         // The copy runs off the main thread; the read grant on the URIs lasts while this activity does.
         new Thread(() -> {

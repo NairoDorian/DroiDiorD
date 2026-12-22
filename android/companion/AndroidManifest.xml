@@ -25,6 +25,16 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".ClipTile"
+            android:exported="true"
+            android:label="Clipboard to PC"
+            android:icon="@android:drawable/ic_menu_send"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
         <!-- DUMP: only the adb shell (and the system) may call it. -->
         <receiver android:name=".Commands" android:exported="true" android:permission="android.permission.DUMP" />
     </application>

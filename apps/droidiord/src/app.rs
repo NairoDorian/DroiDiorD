@@ -1307,7 +1307,13 @@ impl DroidApp {
             "clipboard",
             window,
             cx,
-            async move { droidiord_core::device::set_clipboard(&serial, &text).await },
+            async move {
+                // The companion sets it reliably; without it, the older adb tricks.
+                match droidiord_core::companion::set_clipboard(&serial, &text).await {
+                    Ok(()) => Ok(()),
+                    Err(_) => droidiord_core::device::set_clipboard(&serial, &text).await,
+                }
+            },
             |app, result, window, cx| match result {
                 Ok(()) => app.success(window, cx, "Clipboard sent to the device."),
                 Err(e) => app.error(window, cx, format!("Failed to set the device clipboard: {e}")),

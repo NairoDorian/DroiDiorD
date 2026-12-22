@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 const APK: &[u8] = include_bytes!("../assets/companion.apk");
 /// The APK's version code. Bump it with every change to `android/companion`; older installs are replaced.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const PACKAGE: &str = "deskhelper.companion";
 /// Where the companion's "Send to PC" leaves files (`Share.java`); the adb shell may read and delete there.
 const SHARED: &str = "/sdcard/Android/data/deskhelper.companion/files/shared/";
@@ -61,6 +61,8 @@ pub async fn install(serial: &str) -> Result<()> {
     if !granted.trim().is_empty() {
         return Err(Error::other(format!("could not turn on notification access: {}", granted.trim())));
     }
+    // The "Clipboard to PC" Quick Settings tile; the user can still remove it. Old phones lack the command.
+    let _ = run_shell(serial, &format!("cmd statusbar add-tile {PACKAGE}/.ClipTile")).await;
     Ok(())
 }
 
@@ -192,6 +194,11 @@ pub async fn press(serial: &str, key: &str, index: usize) -> Result<()> {
 pub async fn reply(serial: &str, key: &str, index: usize, text: &str) -> Result<()> {
     let extras = format!(" --es key {} --ei index {index} --es text {}", sh_quote(key), sh_quote(text));
     call(serial, "reply", &extras).await.map(drop)
+}
+
+/// Puts `text` on the phone's clipboard. Works with notification access off too.
+pub async fn set_clipboard(serial: &str, text: &str) -> Result<()> {
+    call(serial, "clip", &format!(" --es text {}", sh_quote(text))).await.map(drop)
 }
 
 async fn call(serial: &str, command: &str, extras: &str) -> Result<String> {

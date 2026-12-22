@@ -375,3 +375,16 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   deleted. After the companion was reinstalled, the next poll reconnected the socket.
   Not checked: sharing from a real app's share sheet, and several files at once. `am start` from the shell
   cannot grant another app's MediaStore URIs, so the tests used `android.resource://` URIs.
+
+## Progress 2026-12-22 (companion version 4: clipboard both ways)
+- Phone to PC: a Quick Settings tile "Clipboard to PC" (`ClipTile`). A tap opens the `Share` activity for
+  a moment. Android 10+ lets an app read the clipboard only while it has focus, so the activity reads it
+  once it has focus. It sends the text through the Send to PC path, and the PC puts it on its clipboard.
+  Installing or updating the companion adds the tile with `cmd statusbar add-tile`; the user can remove
+  it.
+- PC to phone: the companion's receiver has a `clip` command. Apps may set the clipboard from the
+  background, and this command works with notification access off. The app's "send clipboard" button
+  uses it first and falls back to the old adb tricks without the companion.
+- Checked on the Android 15 emulator: version 3 updated itself to 4, and the tile was added. Text with an
+  apostrophe went PC to phone with `clip`. `cmd statusbar click-tile` then brought it back to the PC
+  clipboard. Not checked: a finger tap on the tile on a real phone, and Samsung One UI.

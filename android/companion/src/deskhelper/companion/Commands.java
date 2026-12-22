@@ -3,6 +3,8 @@ package deskhelper.companion;
 import android.app.Notification;
 import android.app.RemoteInput;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
@@ -13,7 +15,7 @@ import org.json.JSONObject;
 /**
  * The PC's entry point, called over adb:
  *
- * <pre>am broadcast -f 32 -n PACKAGE/.Commands -a list|dismiss|action|reply [--es key K] [--ei index I] [--es text T]</pre>
+ * <pre>am broadcast -f 32 -n PACKAGE/.Commands -a list|dismiss|action|reply|clip [--es key K] [--ei index I] [--es text T]</pre>
  *
  * The manifest guards it with {@code android.permission.DUMP}, which the adb shell holds and apps cannot get,
  * so other apps on the phone cannot read notifications through it. The answer is the broadcast result:
@@ -30,6 +32,13 @@ public final class Commands extends BroadcastReceiver {
     }
 
     private static String run(Context context, Intent intent) throws Exception {
+        if ("clip".equals(intent.getAction())) {
+            // Apps may set the clipboard from the background; only reading needs focus.
+            String text = String.valueOf(intent.getStringExtra("text"));
+            ClipboardManager clipboard = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
+            clipboard.setPrimaryClip(ClipData.newPlainText("PC", text));
+            return "ok";
+        }
         Listener listener = Listener.current;
         if (listener == null) {
             throw new IllegalStateException("notification access is off");
