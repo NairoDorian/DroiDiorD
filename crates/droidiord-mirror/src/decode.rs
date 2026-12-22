@@ -119,20 +119,22 @@ mod windows_mf {
             }
         }
 
-        /// Feed one access unit (Annex-B); returns the newest frame it produced.
-        pub fn decode(&mut self, access_unit: &[u8]) -> Result<Option<Frame>, String> {
+        /// Feed one access unit (Annex-B); returns the newest frame it produced. Without
+        /// `convert` the frame is decoded (the codec needs it as a reference) but not turned
+        /// into BGRA, and nothing is returned: nobody shows it.
+        pub fn decode(&mut self, access_unit: &[u8], convert: bool) -> Result<Option<Frame>, String> {
             let sample = self.input_sample(access_unit).map_err(|e| format!("input sample: {e}"))?;
             let mut newest = None;
             unsafe {
                 loop {
                     match self.transform.ProcessInput(0, &sample, 0) {
                         Ok(()) => break,
-                        Err(e) if e.code() == MF_E_NOTACCEPTING => self.drain(&mut newest)?,
+                        Err(e) if e.code() == MF_E_NOTACCEPTING => self.drain(&mut newest, convert)?,
                         Err(e) => return Err(format!("ProcessInput: {e}")),
                     }
                 }
             }
-            self.drain(&mut newest)?;
+            self.drain(&mut newest, convert)?;
             Ok(newest)
         }
 
@@ -152,7 +154,7 @@ mod windows_mf {
             }
         }
 
-        fn drain(&mut self, newest: &mut Option<Frame>) -> Result<(), String> {
+        fn drain(&mut self, newest: &mut Option<Frame>, convert: bool) -> Result<(), String> {
             loop {
                 let mut out = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
@@ -172,7 +174,7 @@ mod windows_mf {
                 };
                 match result {
                     Ok(()) => {
-                        if let Some(frame) = self.read_frame() {
+                        if convert && let Some(frame) = self.read_frame() {
                             *newest = Some(frame);
                         }
                     }
@@ -255,7 +257,7 @@ impl H264Decoder {
     pub fn new(_width: u32, _height: u32) -> Result<Self, String> {
         Err("in-app mirroring needs Windows for now".into())
     }
-    pub fn decode(&mut self, _access_unit: &[u8]) -> Result<Option<Frame>, String> {
+    pub fn decode(&mut self, _access_unit: &[u8], _convert: bool) -> Result<Option<Frame>, String> {
         Ok(None)
     }
 }

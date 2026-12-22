@@ -102,6 +102,8 @@ pub struct MirrorHandle {
     frame_pending: Arc<AtomicBool>,
     /// Frames decoded so far (the stall watchdog reads it).
     frames: Arc<AtomicU64>,
+    /// Nobody shows the picture: frames are decoded but not converted or published.
+    hidden: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     sockets: Vec<TcpStream>,
     server: Arc<Mutex<Option<Child>>>,
@@ -118,6 +120,15 @@ impl MirrorHandle {
     pub fn take_frame(&self) -> Option<Frame> {
         self.frame_pending.store(false, Ordering::Release);
         self.latest.lock().ok()?.take()
+    }
+
+    /// Hidden (a minimized or covered pane), the session keeps decoding to stay in step with
+    /// the stream but skips the per-frame conversion. Shown again, it asks for a key frame so a
+    /// current picture arrives even when the screen does not change.
+    pub fn set_hidden(&self, hidden: bool) {
+        if self.hidden.swap(hidden, Ordering::AcqRel) && !hidden {
+            self.send(ControlMsg::ResetVideo);
+        }
     }
 
     pub fn frame_size(&self) -> (u32, u32) {
@@ -278,6 +289,7 @@ pub fn start(options: MirrorOptions, events: UnboundedSender<MirrorEvent>) -> Re
         latest: Arc::default(),
         frame_pending: Arc::default(),
         frames: Arc::default(),
+        hidden: Arc::default(),
         stopping: Arc::default(),
         sockets: vec![video.try_clone().map_err(|e| e.to_string())?, control.try_clone().map_err(|e| e.to_string())?],
         server,
@@ -308,6 +320,7 @@ pub fn start(options: MirrorOptions, events: UnboundedSender<MirrorEvent>) -> Re
         latest: handle.latest.clone(),
         pending: handle.frame_pending.clone(),
         frames: handle.frames.clone(),
+        hidden: handle.hidden.clone(),
         size: handle.size.clone(),
     };
     spawn_stall_watchdog(sink.clone(), handle.stopping.clone(), handle.control.clone(), events.clone());
@@ -390,7 +403,7 @@ fn video_loop(
             VideoUnit::Packet { config, key_frame, data, .. } => {
                 let Some(unit) = feed.packet(config, key_frame, data) else { continue };
                 let Some(active) = decoder.as_mut() else { continue };
-                match active.decode(&unit) {
+                match active.decode(&unit, !sink.hidden.load(Ordering::Acquire)) {
                     Ok(frame) => {
                         resets = 0;
                         if let Some(frame) = frame {
@@ -426,6 +439,7 @@ struct Sink {
     latest: Arc<Mutex<Option<Frame>>>,
     pending: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
+    hidden: Arc<AtomicBool>,
     size: Arc<Mutex<(u32, u32)>>,
 }
 

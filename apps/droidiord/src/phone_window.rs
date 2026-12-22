@@ -104,6 +104,8 @@ pub struct PhoneWindow {
     pressed: Option<Position>,
     /// `Some(screen size)` inside a desktop-mode pane, which sets it; `None` owns a whole window.
     embedded: Option<(f32, f32)>,
+    /// False while nobody can see the screen (a minimized or covered pane): frames are not converted.
+    shown: bool,
     /// Where the screen was painted last, in window coordinates: input is relative to it.
     origin: Rc<Cell<Point<Pixels>>>,
     focus: FocusHandle,
@@ -160,6 +162,7 @@ impl PhoneWindow {
             status: "Connecting…".into(),
             pressed: None,
             embedded,
+            shown: true,
             origin: Rc::new(Cell::new(Point::default())),
             focus,
             resize_task: None,
@@ -206,7 +209,10 @@ impl PhoneWindow {
             let ok = this
                 .update_in(cx, |view, window, cx| {
                     match result {
-                        Ok(handle) => view.handle = Some(Arc::new(handle)),
+                        Ok(handle) => {
+                            handle.set_hidden(!view.shown);
+                            view.handle = Some(Arc::new(handle));
+                        }
                         Err(e) => {
                             view.status = format!("Could not connect: {e}");
                             view.ended = true;
@@ -288,6 +294,16 @@ impl PhoneWindow {
             match note {
                 Some(note) => window.set_window_title(&format!("{} ({note})", self.title)),
                 None => window.set_window_title(&self.title),
+            }
+        }
+    }
+
+    /// Whether the screen can be seen; a hidden one skips converting and uploading frames.
+    pub fn set_shown(&mut self, shown: bool) {
+        if self.shown != shown {
+            self.shown = shown;
+            if let Some(handle) = &self.handle {
+                handle.set_hidden(!shown);
             }
         }
     }

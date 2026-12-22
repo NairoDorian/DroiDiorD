@@ -502,3 +502,18 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - Not checked: Alt+` (the test tool sends no Alt combinations). A busy picture (a running stopwatch)
   cost noticeably more CPU in the debug build, most of it with the pane minimized, so frame decoding
   and conversion dominate over drawing; numbers were taken on a busy machine and are only rough.
+
+## Progress 2026-12-22 (desktop mode stays windowed; hidden panes skip frame work)
+- Desktop mode no longer switches the window to full screen; it fills the normal window, which
+  keeps its title bar and size (owner's request: always windowed like a traditional app).
+- A pane that nobody can see (minimized, wholly under another pane, or desktop mode left) tells its
+  session so (`MirrorHandle::set_hidden`): frames are still decoded, so the stream stays in step,
+  but are no longer converted to BGRA, published or uploaded. Shown again, the session asks for a
+  key frame (`ResetVideo`) so a current picture arrives even on a still screen.
+- `droidiord-mirror` is built with `opt-level = 3` in debug builds too, so local tests show the real
+  per-frame conversion cost.
+- Checked on the emulator (debug build): desktop mode inside the normal window; the Phone pane
+  streamed, was minimized for over a minute and showed the phone again after a taskbar click; no
+  warnings in the session log.
+- Research on running Android without a phone (SDK emulator, WSA-Next, WSA community builds,
+  apksim and others) is in `docs/research/NO-PHONE-ANDROID.md`, with an ordered plan.

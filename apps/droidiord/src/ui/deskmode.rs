@@ -1,4 +1,4 @@
-//! Desktop mode: the main window becomes a full-screen desktop, DeX style. Android apps open as
+//! Desktop mode: the main window becomes a desktop, DeX style (it stays a normal window). Android apps open as
 //! windows inside it (each on its own virtual display, through the built-in engine) that move,
 //! resize, minimize, maximize and stack like desktop windows; the taskbar lists them.
 //!
@@ -132,6 +132,12 @@ pub struct Pane {
 }
 
 impl Pane {
+    /// Whether this pane, shown, hides all of `other`.
+    fn covers(&self, other: &Pane) -> bool {
+        let (a, b) = (self.rect, other.rect);
+        !self.minimized && a.x <= b.x && a.y <= b.y && a.x + a.w >= b.x + b.w && a.y + a.h >= b.y + b.h
+    }
+
     fn placement(&self) -> Placement {
         match self.snapped {
             Some((snap, free)) => Placement { rect: free, snap: Some(snap) },
@@ -203,7 +209,7 @@ impl DroidApp {
         self.set_desktop_mode(!self.desk.on, window, cx);
     }
 
-    /// Enters (full screen) or leaves desktop mode. Leaving keeps the panes' sessions: they show
+    /// Enters or leaves desktop mode; the window keeps its size and stays windowed. Leaving keeps the panes' sessions: they show
     /// again on the way back in.
     pub fn set_desktop_mode(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.desk.on == on {
@@ -212,8 +218,11 @@ impl DroidApp {
         self.desk.on = on;
         self.desk.drag = None;
         self.start_menu_open = false;
-        if window.is_fullscreen() != on {
-            window.toggle_fullscreen();
+        if !on {
+            // Nobody sees the panes until desktop mode is back; `fit_panes` shows them again.
+            for pane in &self.desk.panes {
+                pane.view.update(cx, |view, _| view.set_shown(false));
+            }
         }
         if on && let Some(serial) = self.selected.clone() {
             self.load_app_icons(&serial, window, cx);
@@ -449,8 +458,9 @@ impl DroidApp {
         cx.notify();
     }
 
-    /// Keeps panes on the desktop after the window changed size (entering full screen, say):
-    /// snapped panes follow it, the others stay reachable.
+    /// Keeps panes on the desktop after the window changed size: snapped panes follow it, the
+    /// others stay reachable. Also tells each pane whether it can be seen: a minimized pane, or
+    /// one wholly under another, skips converting its frames.
     pub(crate) fn fit_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let area = desk_area(window);
         self.desk.area = area;
@@ -464,6 +474,10 @@ impl DroidApp {
                 let (w, h) = rect.screen();
                 pane.view.update(cx, |view, cx| view.set_area(w, h, window, cx));
             }
+        }
+        for (i, pane) in self.desk.panes.iter().enumerate() {
+            let shown = !pane.minimized && !self.desk.panes[i + 1..].iter().any(|top| top.covers(pane));
+            pane.view.update(cx, |view, _| view.set_shown(shown));
         }
     }
 

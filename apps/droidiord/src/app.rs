@@ -225,7 +225,7 @@ pub struct DroidApp {
     pub transfers: crate::ui::files::Transfers,
     pub start_menu_open: bool,
     pub open_folder: Option<String>,
-    /// Desktop mode: the window is a full-screen desktop and apps open as panes inside it.
+    /// Desktop mode: the window is a desktop and apps open as panes inside it.
     pub desk: crate::ui::deskmode::Desk,
 
     // Apps tab.

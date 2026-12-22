@@ -94,7 +94,7 @@ impl DroidApp {
             (row(if self.log_open { "Hide logs" } else { "Show logs" }).action(Box::new(ToggleLogs)), Pick::Done),
             (
                 row(if self.desk.on { "Leave desktop mode" } else { "Enter desktop mode" })
-                    .keywords(["dex", "full screen", "windows"])
+                    .keywords(["dex", "desktop", "windows"])
                     .action(Box::new(ToggleDesktopMode)),
                 Pick::Done,
             ),
