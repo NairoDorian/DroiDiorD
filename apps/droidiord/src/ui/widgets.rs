@@ -128,7 +128,7 @@ impl DroidApp {
     }
 }
 
-/// Two-letter app badge, coloured by package (OMEGUI's gradients, as solid pairs).
+/// Two-letter app badge, coloured by package.
 pub fn app_badge(package: &str, label: &str, size: f32) -> Div {
     const COLORS: [(u32, u32); 7] = [
         (0x38bdf8, 0x6366f1),

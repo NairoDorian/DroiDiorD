@@ -1,14 +1,15 @@
 # DroiDiorD
 
 Mirror, control and manage Android devices from one native window. DroiDiorD drives the
-official [scrcpy](https://github.com/Genymobile/scrcpy) and `adb`, and is the Rust + GPUI
-successor of OMEGUI (Tauri + SolidJS), which sits next to it in `../OMEGUI`.
+official [scrcpy](https://github.com/Genymobile/scrcpy) and `adb`, and is written in Rust with
+GPUI.
 
 ## What it does
 
 - **Devices**: live list (`adb track-devices`, no polling), USB and Wi-Fi, per-device nickname,
   default preset, auto-mirror on connect, and per-device overrides (codec, hardware decoding,
-  audio codec, encoder).
+  audio codec, encoder). Android emulators and WSA already on this PC are offered with Connect, and
+  stopped Android Virtual Devices of an installed SDK start without a window from the list.
 - **Wireless**: connect by IP, Android 11+ pairing by code or by QR (the QR is painted natively),
   LAN scan over mDNS, and one-click USB → Wi-Fi.
 - **Mirror**: every scrcpy 5.0.1 option, generated from one schema, filterable, with advanced
@@ -25,8 +26,8 @@ successor of OMEGUI (Tauri + SolidJS), which sits next to it in `../OMEGUI`.
 - **Device wall**: every device at once: screenshots as previews, tile-and-mirror all, broadcast
   keys, batch screenshot / install / push, and one shell command run on all.
 - **Settings**: ten themes, scrcpy + adb install and update (verified against GitHub's
-  `SHA256SUMS`), custom tool folder, update lanes, per-user install, backup and restore (OMEGUI's
-  format), import from OMEGUI's database, and a diagnostics console limited to adb and scrcpy.
+  `SHA256SUMS`), custom tool folder, update lanes, per-user install, backup and restore, and a
+  diagnostics console limited to adb and scrcpy.
 
 ## Quick start
 

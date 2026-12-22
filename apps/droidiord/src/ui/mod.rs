@@ -154,17 +154,7 @@ impl DroidApp {
             .child(
                 h_flex()
                     .gap_3()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BLACK)
-                            .text_color(p.accent)
-                            .child("Droi")
-                            .child(div().text_color(p.accent2).child("Dior"))
-                            .child("D")
-                            .flex()
-                            .flex_row(),
-                    )
+                    .child(div().text_lg().font_weight(FontWeight::BLACK).text_color(p.accent).child(brand::NAME))
                     .child(hint(&p, crate::build_info::describe(&self.build))),
             )
             .child(

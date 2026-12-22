@@ -1,7 +1,6 @@
-# DroiDiorD: port of OMEGUI from Tauri + SolidJS to native Rust + GPUI
+# DroiDiorD plan
 
-Started 2026-12-11. No earlier GPUI port plan existed in the workspace, its git history or the
-session notes, so this file is the plan.
+Started 2026-12-11.
 
 ## Decisions
 
@@ -11,8 +10,7 @@ session notes, so this file is the plan.
 - **One root view** (`DroidApp`) whose render code is split across `ui/*` modules; child entities only
   for kit text inputs. The backend owns a 2-thread tokio runtime (`Core::spawn`); the UI awaits its
   `JoinHandle`s from GPUI tasks and drains one `CoreEvent` channel (replaces Tauri events).
-- **Storage**: SQLite (rusqlite). Migrations 0001-0003 are OMEGUI's, unchanged, so
-  `Store::import_omegui` copies an OMEGUI database table by table; backups use OMEGUI's JSON shape.
+- **Storage**: SQLite (rusqlite) with numbered migrations; backups are one JSON file.
 - **Tools**: still the official `scrcpy` + `adb`, installed into the per-user data folder and
   checked against the release's `SHA256SUMS`; scrcpy below 3.3.4 is flagged (CVE-2025-34449).
 - **Updates** (NodeVibeCode D-78/D-82): lanes `dev`, `nightly`, `weekly`, `stable` + `local-build`;
@@ -55,27 +53,6 @@ session notes, so this file is the plan.
 | Gates | `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace`: green. |
 | Release key | None yet: `crates/droidiord-update/release-keys.pub` is empty, so update installs are refused by design until `cargo xtask release-keygen` runs. |
 | CI lanes | `.github/workflows/ci.yml` and `lanes.yml` (moved into this repository 2026-12-22); publishing runs only when the repository variable `DROIDIORD_PUBLISH` is `true`. Releases must live in a public repository (default `NairoDorian/DroiDiorD`) for installed apps to download them. |
-
-### Parity with OMEGUI
-
-| OMEGUI area | DroiDiorD |
-|---|---|
-| Device list, wireless (connect, code, QR, scan, USB→Wi-Fi) | Ported. |
-| Device profile, overrides, telemetry, clipboard sync | Ported (overrides add a video encoder box). |
-| Preference panel (all flags, filter, advanced, detection) | Ported, generated from `core::schema`. |
-| Presets, history, command preview, .bat/.sh export | Ported, plus rename and set-default. |
-| Exit handling, AAC retry, reconnect, friendly errors | Ported. |
-| DeX desktop (grid, folders, taskbar, start menu, tiling, media keys, wallpapers) | Ported; wallpapers are two-stop gradients (GPUI has no radial gradients). |
-| App drawer | Ported. |
-| Device wall | Ported, except the master→follower synchronised tap. |
-| Keymap Studio | **Not ported yet.** |
-| Setup wizard | Replaced by the header install button and `cargo xtask setup`. |
-| Global (system-wide) hotkeys | **Not ported**: GPUI binds keys only while the window is focused. |
-| Updater, lanes, per-user install | New. |
-
-OMEGUI bugs fixed in the port: DeX launch stats wrote a missing column; per-device shell fallback;
-`hwdec=no` normalised to `disabled`; presets saved without the device serial; launch paths that
-skipped history and reconnect now go through one `start_mirror_with`.
 
 ## Roadmap (2026-12-22)
 
@@ -327,8 +304,8 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - Gate green, 138 tests.
 
 ## Progress 2026-12-22 (own repository; companion live push)
-- DroiDiorD is now its own repository, https://github.com/NairoDorian/DroiDiorD (public, Apache-2.0). The
-  OMEGUI repository ignores the folder. The pre-commit hook runs the gate from the repository root.
+- DroiDiorD is now its own repository, https://github.com/NairoDorian/DroiDiorD (public, Apache-2.0).
+  The pre-commit hook runs the gate from the repository root.
   `.gitattributes` keeps LF line endings.
 - Companion version 2: the notification listener also listens on the abstract socket
   `deskhelper.companion`. It accepts only uid 2000 (adb shell) and 0, and writes the line `changed` when a
@@ -442,8 +419,8 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 
 ## Progress 2026-12-22 (release pipeline)
 - Workflows live in this repository now: `.github/workflows/ci.yml` (the gate on pushes to main, pull
-  requests and by hand) and `lanes.yml` (dev, nightly, weekly, stable). They were in the old OMEGUI
-  folder and never ran. Actions are pinned to release commits: checkout v7.0.1, rust-cache v2.9.3.
+  requests and by hand) and `lanes.yml` (dev, nightly, weekly, stable). They had never run
+  before. Actions are pinned to release commits: checkout v7.0.1, rust-cache v2.9.3.
 - The lanes build without the key and sign in a step of their own; only that step reads the
   `DROIDIORD_RELEASE_KEY` secret, which `cargo xtask` takes from the environment as the key text (a
   key file path still works locally), so it never lands on disk. Publishing still needs the
@@ -535,3 +512,21 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   appeared, `emulator-5554`'s port 5555 was not probed, Connect added `127.0.0.1:6520` (offline,
   as the stand-in speaks no adb), the offer then disappeared, and after the listener stopped a
   Refresh showed no offer. No real WSA, MuMu, BlueStacks or LDPlayer was tested.
+
+## Progress 2026-12-22 (Android Virtual Devices from the device list; one-colour name)
+- New `droidiord-core::emulator`: finds an Android SDK already on this PC (`ANDROID_HOME`,
+  `ANDROID_SDK_ROOT`, then the Android Studio default folder), lists its AVDs
+  (`emulator -list-avds`), starts one with `-no-window -no-audio -no-boot-anim` and shuts one down
+  with `adb emu kill`. Nothing is downloaded or installed. A started emulator is tied to the app
+  like a mirror, so quitting the app stops it; its output goes to `logs/emulator-<avd>.log`, and if
+  it ends within 5 s the error shows its last line.
+- `discovery::this_pc` gathers open emulator and WSA ports, stopped AVDs (running ones are matched
+  by `adb emu avd name`) and WSA-Next. The device list shows each stopped AVD with Start, and an
+  emulator row's ✕ shuts it down. The list is looked up again whenever adb's device set changes.
+- The header shows the product name in one colour from `brand::NAME` (it was split into three
+  hard-coded parts in two colours).
+- Docs and code comments no longer describe the earlier Tauri app; the backup and database import
+  code stays.
+- Checked on the SDK emulator (debug build): ✕ shut `droid_test_35` down cleanly, the list then
+  offered it with Start, Start booted it headless (about 50 s on this busy machine), the offer
+  disappeared, and "Mirror in app window" showed its home screen. No warnings in the session log.

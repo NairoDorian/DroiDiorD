@@ -18,7 +18,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, img, linear_color_stop, linear_gradient, px,
 };
 
-/// Wallpaper presets as two-stop gradients (OMEGUI's radial meshes, simplified).
+/// Wallpaper presets as two-stop gradients.
 pub const WALLPAPERS: [(&str, &str, u32, u32); 8] = [
     ("dex-aurora", "Aurora", 0x0b1a3a, 0x3b1d6e),
     ("cyber-neon", "Cyber neon", 0x3b0a45, 0x052e4a),

@@ -55,7 +55,6 @@ impl DroidApp {
             }
             let select_serial = serial.clone();
             let toggle_serial = serial.clone();
-            let disconnect_serial = serial.clone();
             list = list.child(
                 h_flex()
                     .id(gpui_kit::ElementId::Name(format!("device-{serial}").into()))
@@ -95,27 +94,7 @@ impl DroidApp {
                                     .child(state),
                             ),
                     )
-                    .when(device.is_wireless(), |el| {
-                        el.child(
-                            Button::new(gpui_kit::ElementId::Name(format!("disconnect-{serial}").into()))
-                                .xsmall()
-                                .ghost()
-                                .label("✕")
-                                .tooltip("Disconnect")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    let address = disconnect_serial.clone();
-                                    this.run(
-                                        window,
-                                        cx,
-                                        async move { droidiord_core::adb::disconnect(&address).await },
-                                        |app, result, window, cx| match result {
-                                            Ok(_) => app.refresh_devices(window, cx),
-                                            Err(e) => app.error(window, cx, format!("Disconnect failed: {e}")),
-                                        },
-                                    );
-                                })),
-                        )
-                    })
+                    .children(Self::device_close_button(device, cx))
                     .child(
                         Button::new(gpui_kit::ElementId::Name(format!("mirror-{serial}").into()))
                             .xsmall()
@@ -168,19 +147,52 @@ impl DroidApp {
             .child(self.render_local_targets(cx))
     }
 
-    /// Emulators and WSA found on this PC that adb does not list yet, each with "Connect".
+    /// ✕ on a device row: disconnect a Wi-Fi or loopback device, or shut an SDK emulator down.
+    fn device_close_button(device: &droidiord_core::adb::Device, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let serial = device.serial.clone();
+        let emulator = serial.starts_with("emulator-");
+        if !emulator && !device.is_wireless() {
+            return None;
+        }
+        Some(
+            Button::new(gpui_kit::ElementId::Name(format!("close-{serial}").into()))
+                .xsmall()
+                .ghost()
+                .label("✕")
+                .tooltip(if emulator { "Shut down this emulator" } else { "Disconnect" })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    let address = serial.clone();
+                    if emulator {
+                        return this.shut_down_emulator(address, window, cx);
+                    }
+                    this.run(
+                        window,
+                        cx,
+                        async move { droidiord_core::adb::disconnect(&address).await },
+                        |app, result, window, cx| match result {
+                            Ok(_) => app.refresh_devices(window, cx),
+                            Err(e) => app.error(window, cx, format!("Disconnect failed: {e}")),
+                        },
+                    );
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Emulators, WSA and stopped AVDs found on this PC that adb does not list yet.
     fn render_local_targets(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = theme::palette(cx);
         let offered: Vec<_> = self
-            .local_targets
+            .this_pc
+            .targets
             .iter()
             .filter(|t| !droidiord_core::discovery::listed_locally(t.port, &self.devices))
             .collect();
-        let wsa_off = self.wsa_next
+        let wsa_off = self.this_pc.wsa_next
             && !offered.iter().any(|t| t.port == 58526)
             && !droidiord_core::discovery::listed_locally(58526, &self.devices);
         let mut list = v_flex().gap_1();
-        if !offered.is_empty() {
+        if !offered.is_empty() || !self.this_pc.avds.is_empty() {
             list = list.child(hint(&p, "On this PC"));
         }
         for target in offered {
@@ -202,6 +214,29 @@ impl DroidApp {
                             .loading(self.is_busy("wireless"))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.connect_discovered("127.0.0.1".to_string(), port, window, cx)
+                            })),
+                    ),
+            );
+        }
+        for avd in &self.this_pc.avds {
+            let name = avd.clone();
+            list = list.child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_xs().truncate().child(avd.clone()))
+                            .child(hint(&p, "Android Virtual Device")),
+                    )
+                    .child(
+                        Button::new(gpui_kit::ElementId::Name(format!("start-avd-{avd}").into()))
+                            .xsmall()
+                            .label("Start")
+                            .loading(self.is_busy("avd"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.start_avd(name.clone(), window, cx)
                             })),
                     ),
             );

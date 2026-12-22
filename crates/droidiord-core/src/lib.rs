@@ -38,6 +38,7 @@ pub mod device;
 pub mod dex;
 pub mod dex_wm;
 pub mod discovery;
+pub mod emulator;
 pub mod error;
 pub mod events;
 pub mod fallback;

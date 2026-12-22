@@ -2,7 +2,7 @@
 //!
 //! The schedule is a pure state machine so it is tested without devices or
 //! clocks: the UI feeds it the device list on every change and acts on what
-//! it returns. Ported from OMEGUI's `reconnect.ts` (one window, one retry).
+//! it returns (one window, one retry).
 
 use crate::adb::Device;
 use crate::scrcpy::ScrcpyConfig;

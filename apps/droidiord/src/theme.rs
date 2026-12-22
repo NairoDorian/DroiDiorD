@@ -1,4 +1,4 @@
-//! The ten OMEGUI themes, applied to gpui-kit's theme tokens plus a small
+//! The ten themes, applied to gpui-kit's theme tokens plus a small
 //! palette the app's own surfaces read.
 
 use gpui_kit::component::{Theme, ThemeMode};
@@ -145,7 +145,6 @@ pub const THEMES: [ThemeDef; 10] = [
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub accent: Hsla,
-    pub accent2: Hsla,
     pub bg: Hsla,
     pub surface: Hsla,
     pub surface2: Hsla,
@@ -165,7 +164,7 @@ pub fn alpha(color: Hsla, a: f32) -> Hsla {
     Hsla { a, ..color }
 }
 
-// Status colours (Tailwind 400 shades, as OMEGUI used).
+// Status colours (Tailwind 400 shades).
 pub fn sky() -> Hsla {
     hex(0x38bdf8)
 }
@@ -197,7 +196,6 @@ pub fn current_id(cx: &App) -> &'static str {
 fn palette_of(t: &ThemeDef) -> Palette {
     Palette {
         accent: hex(t.accent),
-        accent2: hex(t.accent2),
         bg: hex(t.bg),
         surface: hex(t.surface),
         surface2: hex(t.surface2),

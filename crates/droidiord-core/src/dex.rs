@@ -1,7 +1,7 @@
 //! Desktop mode ("DeX"): each Android app in its own scrcpy window, on its
 //! own virtual display (`--new-display=WxH/dpi --start-app=+<package>`).
 //!
-//! Lessons carried over from OMEGUI and the projects it studied:
+//! Lessons from other scrcpy front ends:
 //!   * Android-Dex #153: Samsung One UI throws a SecurityException for
 //!     `--display-ime-policy=local` on non-rooted devices, so it is omitted there.
 //!   * Android-Dex #132: hardware encoders reject sizes above 4096 px and odd

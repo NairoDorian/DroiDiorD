@@ -2,11 +2,11 @@
 //!
 //! The config is decomposed into option groups (Video/Audio/Control/Device/
 //! Window/App/Capture/Camera/Connection/Misc), the maintainable pattern from
-//! flutter-scrcpygui. Field names serialize as camelCase, which keeps presets
-//! and backups written by OMEGUI (the Tauri predecessor) loadable unchanged.
+//! flutter-scrcpygui. Field names serialize as camelCase, which keeps saved
+//! presets and backups loadable unchanged.
 //!
-//! `to_args()` is checked against `tests/fixtures/parity.json`, the fixture
-//! file OMEGUI shared between its Rust and TypeScript builders. When you add a
+//! `to_args()` is checked against the fixtures in `tests/fixtures/parity.json`.
+//! When you add a
 //! flag: add the field here, emit it in `to_args()`, describe it in
 //! [`crate::schema`], and extend a fixture.
 //!
@@ -720,7 +720,7 @@ mod tests {
         expected: Vec<String>,
     }
 
-    /// The fixture file OMEGUI shared between its Rust and TypeScript builders.
+    /// Expected arguments for sample configurations.
     const PARITY_FIXTURES: &str = include_str!("../../tests/fixtures/parity.json");
 
     #[test]

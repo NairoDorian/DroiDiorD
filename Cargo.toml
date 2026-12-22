@@ -1,4 +1,4 @@
-# DroiDiorD — native Rust + GPUI successor of OMEGUI (Tauri + SolidJS).
+# Native Rust + GPUI app to mirror, control and manage Android devices.
 # Layering: droidiord-core (no UI) <- droidiord-update, droidiord-mirror (no UI) <- apps/droidiord (GPUI).
 [workspace]
 resolver = "3"
@@ -56,7 +56,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 flate2 = "1.1.10"
 tar = "0.4.46"
 
-# Durable storage (presets, device profiles, history, DeX shell). Same schema as OMEGUI.
+# Durable storage (presets, device profiles, history, DeX shell).
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 # Release signatures: Ed25519 minisign. Verify in the app, sign in xtask.

@@ -8,7 +8,7 @@
 //! which [`crate::scrcpy::resolve_binary`] searches second. Nothing is written
 //! next to the executable, so an install under `Program Files` keeps working.
 //!
-//! Ported from OMEGUI's `binaries.rs` (itself from scrcpy-gui, MIT).
+//! The approach follows scrcpy-gui's installer (MIT).
 
 use crate::error::{Error, Result};
 use crate::process::tokio_command;

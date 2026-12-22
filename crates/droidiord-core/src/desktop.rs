@@ -274,7 +274,7 @@ pub fn initials(label: &str) -> String {
     if letters.is_empty() { "AP".into() } else { letters.to_uppercase() }
 }
 
-/// A stable 0..7 colour slot for a package (OMEGUI's `hashColor`).
+/// A stable 0..7 colour slot for a package.
 pub fn color_slot(package: &str) -> usize {
     let mut h: u32 = 0;
     for code in package.encode_utf16() {

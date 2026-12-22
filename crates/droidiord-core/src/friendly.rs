@@ -1,7 +1,6 @@
 //! Turn raw scrcpy and adb output into a sentence with a next step.
 //!
-//! Ported from OMEGUI's `errors.ts` (`classifyScrcpyError`): the last lines of
-//! a failed session are matched in order; the first match wins.
+//! The last lines of a failed session are matched in order; the first match wins.
 
 /// What the app can do about a classified failure by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

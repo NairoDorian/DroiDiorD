@@ -13,7 +13,7 @@
 
 use crate::error::{Error, Result};
 use crate::state::PairingSession;
-use crate::{Core, CoreEvent, adb};
+use crate::{Core, CoreEvent, adb, emulator};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -191,6 +191,29 @@ pub async fn local_targets(devices: Vec<adb::Device>) -> Vec<DiscoveredDevice> {
     let mut found: Vec<_> = probes.join_all().await.into_iter().flatten().collect();
     found.sort_by_key(|d| d.port);
     found
+}
+
+/// Android on this PC that the device list can offer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ThisPc {
+    /// Emulators and WSA with an open adb port that adb does not list yet.
+    pub targets: Vec<DiscoveredDevice>,
+    /// Android Virtual Devices of the SDK that are not running.
+    pub avds: Vec<String>,
+    /// WSA-Next is installed (detected only).
+    pub wsa_next: bool,
+}
+
+/// Look for Android on this PC: open emulator and WSA ports, stopped AVDs, WSA-Next.
+pub async fn this_pc() -> ThisPc {
+    let devices = adb::list_devices().await.unwrap_or_default();
+    let mut running = Vec::new();
+    for device in &devices {
+        running.extend(emulator::avd_name(&device.serial).await);
+    }
+    let (targets, mut avds) = tokio::join!(local_targets(devices), emulator::list_avds());
+    avds.retain(|avd| !running.contains(avd));
+    ThisPc { targets, avds, wsa_next: wsa_next_installed() }
 }
 
 /// WSA-Next (github.com/wesmar/wsa-next) sits in its default folder. We only detect it: it is

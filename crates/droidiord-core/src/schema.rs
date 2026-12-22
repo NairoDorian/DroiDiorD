@@ -1,6 +1,6 @@
 //! Every scrcpy flag as a descriptor, so the options panel is rendered
 //! generically and adding a flag is one entry (escrcpy's preference model,
-//! typed; ported from OMEGUI's `preference-schema.ts`).
+//! typed).
 //!
 //! `path` addresses a field of [`ScrcpyConfig`] in its camelCase JSON form
 //! (`group.key`, or a top-level key). Reads and writes go through

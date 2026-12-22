@@ -191,10 +191,8 @@ pub struct DroidApp {
     pub qr: Option<Arc<QrPairing>>,
     pub pairing: Option<PairingEvent>,
     pub discovered: Vec<DiscoveredDevice>,
-    /// Emulators and WSA on this PC with an open adb port (`discovery::local_targets`).
-    pub local_targets: Vec<DiscoveredDevice>,
-    /// WSA-Next is installed (detected only, never installed by us).
-    pub wsa_next: bool,
+    /// Emulators, WSA and stopped AVDs on this PC (`discovery::this_pc`).
+    pub this_pc: droidiord_core::discovery::ThisPc,
 
     // Layout.
     pub tab: Tab,
@@ -405,8 +403,7 @@ impl DroidApp {
             qr: None,
             pairing: None,
             discovered: Vec::new(),
-            local_targets: Vec::new(),
-            wsa_next: false,
+            this_pc: Default::default(),
             tab: Tab::Mirror,
             busy: HashSet::new(),
             modal: None,
@@ -647,7 +644,13 @@ impl DroidApp {
         let online: HashSet<String> = devices.iter().filter(|d| d.is_online()).map(|d| d.serial.clone()).collect();
         let came_back: Vec<String> =
             online.iter().filter(|s| !self.devices.iter().any(|d| &d.serial == *s && d.is_online())).cloned().collect();
+        let serials = |list: &[Device]| list.iter().map(|d| d.serial.clone()).collect::<HashSet<_>>();
+        let changed = serials(&devices) != serials(&self.devices);
         self.devices = devices;
+        if changed {
+            // An emulator started or stopped, or a target was connected: offer what is left.
+            self.find_local_targets(window, cx);
+        }
         for serial in came_back {
             self.reconnect_app_windows(&serial, window, cx);
         }
@@ -1173,21 +1176,41 @@ impl DroidApp {
         );
     }
 
-    /// Probe this PC for emulators and WSA to offer in the device list. Lists adb's devices first
-    /// so ports adb already holds are never touched.
+    /// Look for emulators, WSA and stopped AVDs on this PC to offer in the device list.
     pub fn find_local_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_busy("local", window, cx, droidiord_core::discovery::this_pc(), |app, found, _, _| {
+            app.this_pc = found;
+        });
+    }
+
+    /// Start a stopped Android Virtual Device without a window.
+    pub fn start_avd(&mut self, avd: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = avd.clone();
         self.run_busy(
-            "local",
+            "avd",
             window,
             cx,
-            async {
-                let devices = droidiord_core::adb::list_devices().await.unwrap_or_default();
-                let found = droidiord_core::discovery::local_targets(devices).await;
-                (found, droidiord_core::discovery::wsa_next_installed())
+            async move { droidiord_core::emulator::start(&name).await },
+            move |app, result, window, cx| match result {
+                Ok(()) => {
+                    app.this_pc.avds.retain(|a| a != &avd);
+                    app.info(window, cx, format!("Starting {avd}: it shows up in the list and is ready once booted."));
+                }
+                Err(e) => app.error(window, cx, format!("Could not start {avd}: {e}")),
             },
-            |app, (found, wsa_next), _, _| {
-                app.local_targets = found;
-                app.wsa_next = wsa_next;
+        );
+    }
+
+    /// Shut an SDK emulator down cleanly.
+    pub fn shut_down_emulator(&mut self, serial: String, window: &mut Window, cx: &mut Context<Self>) {
+        let target = serial.clone();
+        self.run(
+            window,
+            cx,
+            async move { droidiord_core::emulator::shut_down(&target).await },
+            move |app, result, window, cx| match result {
+                Ok(()) => app.info(window, cx, format!("Shutting down {}…", app.device_label(&serial))),
+                Err(e) => app.error(window, cx, format!("Could not shut down {serial}: {e}")),
             },
         );
     }

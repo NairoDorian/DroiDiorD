@@ -1,5 +1,5 @@
 //! DroiDiorD: mirror, control and manage Android devices (scrcpy + adb) from a
-//! native GPUI window. Successor of OMEGUI (Tauri + SolidJS).
+//! native GPUI window.
 //!
 //! Before GPUI starts, the executable may run in a helper mode instead:
 //!   * `--apply-update …`: put a staged update in place (see `droidiord_update::apply`).
