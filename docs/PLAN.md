@@ -115,6 +115,9 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 3. Per-app audio mute (`cmd appops set <pkg> PLAY_AUDIO ignore`) — done 2026-12-22 (entry below).
 4. scrcpy launch fallback ladder remembered per device (SCRCPY-Studio's idea) — done 2026-12-22 for
    the scrcpy mirror (entry below).
+5. Virtual list for big folders in the Files tab — done 2026-12-22 (entry below).
+6. Command palette (Ctrl+K): tabs, devices, quick actions.
+7. Tray icon: show/hide, devices, quit.
 
 **E. Later**
 - Audio in the built-in engine (raw or Opus stream to WASAPI).
@@ -403,3 +406,9 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   and artwork. Version 4 updated to 5, the card showed the cover, "Hello, World" and "The Band".
   Not checked: covers given only as a URI (`METADATA_KEY_ART_URI`), which the companion does not load,
   and real music apps.
+
+## Progress 2026-12-22 (roadmap D5: virtual list in the Files tab)
+- The Files tab draws its rows with GPUI's `uniform_list`, so only the rows in sight are built. The
+  1000-row cap and its "Showing the first …" note are gone.
+- Rows now set `w_full()`; inside a uniform list they otherwise shrink to their content.
+- Checked on the Android 15 emulator with a folder of 3000 files: it opened and scrolled past row 1200.

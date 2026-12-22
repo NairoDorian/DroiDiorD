@@ -19,9 +19,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// shortcut: a plain list draws every row; past this many it stops. Virtualize in plan phase 6.
-const MAX_ROWS: usize = 1000;
-
 /// PC-to-phone copies, oldest first, for every device.
 #[derive(Default)]
 pub struct Transfers {
@@ -346,10 +343,21 @@ impl DroidApp {
         let serial = self.selected.clone().unwrap_or_default();
         let default_view = FilesView::default();
         let view = self.files.get(&serial).unwrap_or(&default_view);
-        let mut list = v_flex().gap_px();
-        for (ix, entry) in view.entries.iter().take(MAX_ROWS).enumerate() {
-            list = list.child(self.render_file_row(&serial, &view.dir, ix, entry, cx));
-        }
+        // Only the rows in sight are built, so folders with thousands of files stay quick.
+        let list_serial = serial.clone();
+        let list = gpui_kit::uniform_list(
+            "files-list",
+            view.entries.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let Some(view) = this.files.get(&list_serial) else { return Vec::new() };
+                let range = range.start.min(view.entries.len())..range.end.min(view.entries.len());
+                range
+                    .map(|ix| {
+                        this.render_file_row(&list_serial, &view.dir, ix, &view.entries[ix], cx).into_any_element()
+                    })
+                    .collect()
+            }),
+        );
         let status = if let Some(error) = &view.error {
             Some(error.clone())
         } else if view.loading && view.entries.is_empty() {
@@ -367,10 +375,7 @@ impl DroidApp {
             .child(hint(&p, "Drop files from the PC on this window to copy them into this folder."))
             .children(self.render_transfers(&serial, cx))
             .children(status.map(|s| hint(&p, s)))
-            .when(view.entries.len() > MAX_ROWS, |el| {
-                el.child(hint(&p, format!("Showing the first {MAX_ROWS} of {} entries.", view.entries.len())))
-            })
-            .child(div().id("files-list").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .child(list.flex_1().min_h_0())
             .into_any_element()
     }
 
@@ -507,6 +512,7 @@ impl DroidApp {
         let actions = self.render_file_actions(serial, ix, path, folder, entry.kind == EntryKind::Dir, cx);
         h_flex()
             .id(ElementId::Name(format!("file-{ix}").into()))
+            .w_full()
             .gap_3()
             .px_2()
             .py_1()
