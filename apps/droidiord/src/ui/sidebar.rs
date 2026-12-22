@@ -71,10 +71,11 @@ impl DroidApp {
                         this.select_device(Some(select_serial.clone()), window, cx);
                         cx.notify();
                     }))
-                    .child(chip(
-                        if device.is_wireless() { theme::emerald() } else { theme::sky() },
-                        if device.is_wireless() { "Wi-Fi" } else { "USB" },
-                    ))
+                    .child(match (device.is_on_this_pc(), device.is_wireless()) {
+                        (true, _) => chip(theme::purple(), "PC"),
+                        (false, true) => chip(theme::emerald(), "Wi-Fi"),
+                        (false, false) => chip(theme::sky(), "USB"),
+                    })
                     .child(
                         v_flex()
                             .flex_1()
@@ -156,13 +157,58 @@ impl DroidApp {
                                 .ghost()
                                 .label("Refresh")
                                 .loading(self.is_busy("devices"))
-                                .on_click(
-                                    cx.listener(|this, _: &ClickEvent, window, cx| this.refresh_devices(window, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.refresh_devices(window, cx);
+                                    this.find_local_targets(window, cx);
+                                })),
                         ),
                 ),
             )
             .child(list)
+            .child(self.render_local_targets(cx))
+    }
+
+    /// Emulators and WSA found on this PC that adb does not list yet, each with "Connect".
+    fn render_local_targets(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = theme::palette(cx);
+        let offered: Vec<_> = self
+            .local_targets
+            .iter()
+            .filter(|t| !droidiord_core::discovery::listed_locally(t.port, &self.devices))
+            .collect();
+        let wsa_off = self.wsa_next
+            && !offered.iter().any(|t| t.port == 58526)
+            && !droidiord_core::discovery::listed_locally(58526, &self.devices);
+        let mut list = v_flex().gap_1();
+        if !offered.is_empty() {
+            list = list.child(hint(&p, "On this PC"));
+        }
+        for target in offered {
+            let port = target.port;
+            list = list.child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_xs().truncate().child(target.name.clone()))
+                            .child(hint(&p, format!("127.0.0.1:{port}"))),
+                    )
+                    .child(
+                        Button::new(gpui_kit::ElementId::Name(format!("connect-local-{port}").into()))
+                            .xsmall()
+                            .label("Connect")
+                            .loading(self.is_busy("wireless"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.connect_discovered("127.0.0.1".to_string(), port, window, cx)
+                            })),
+                    ),
+            );
+        }
+        list.when(wsa_off, |el| {
+            el.child(hint(&p, "WSA-Next is installed: run `WSA-Next developer-mode on`, then Refresh to connect it."))
+        })
     }
 
     fn render_wireless(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -300,7 +346,8 @@ impl DroidApp {
                     .into_any_element()
             }
             WirelessTab::Usb => {
-                let can = self.selected_device().is_some_and(|d| d.is_online() && !d.is_wireless());
+                let can =
+                    self.selected_device().is_some_and(|d| d.is_online() && !d.is_wireless() && !d.is_on_this_pc());
                 v_flex()
                     .gap_2()
                     .child(hint(

@@ -191,6 +191,10 @@ pub struct DroidApp {
     pub qr: Option<Arc<QrPairing>>,
     pub pairing: Option<PairingEvent>,
     pub discovered: Vec<DiscoveredDevice>,
+    /// Emulators and WSA on this PC with an open adb port (`discovery::local_targets`).
+    pub local_targets: Vec<DiscoveredDevice>,
+    /// WSA-Next is installed (detected only, never installed by us).
+    pub wsa_next: bool,
 
     // Layout.
     pub tab: Tab,
@@ -401,6 +405,8 @@ impl DroidApp {
             qr: None,
             pairing: None,
             discovered: Vec::new(),
+            local_targets: Vec::new(),
+            wsa_next: false,
             tab: Tab::Mirror,
             busy: HashSet::new(),
             modal: None,
@@ -491,6 +497,7 @@ impl DroidApp {
         );
         app.refresh_tools(window, cx);
         app.refresh_devices(window, cx);
+        app.find_local_targets(window, cx);
         crate::updates::on_start(&mut app, window, cx);
         app
     }
@@ -1153,6 +1160,7 @@ impl DroidApp {
     }
 
     pub fn scan_lan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_local_targets(window, cx);
         self.run_busy(
             "scan",
             window,
@@ -1161,6 +1169,25 @@ impl DroidApp {
             |app, result, window, cx| match result {
                 Ok(found) => app.discovered = found,
                 Err(e) => app.error(window, cx, format!("LAN scan failed: {e}")),
+            },
+        );
+    }
+
+    /// Probe this PC for emulators and WSA to offer in the device list. Lists adb's devices first
+    /// so ports adb already holds are never touched.
+    pub fn find_local_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_busy(
+            "local",
+            window,
+            cx,
+            async {
+                let devices = droidiord_core::adb::list_devices().await.unwrap_or_default();
+                let found = droidiord_core::discovery::local_targets(devices).await;
+                (found, droidiord_core::discovery::wsa_next_installed())
+            },
+            |app, (found, wsa_next), _, _| {
+                app.local_targets = found;
+                app.wsa_next = wsa_next;
             },
         );
     }
@@ -1176,6 +1203,9 @@ impl DroidApp {
                 Ok(_) => {
                     app.success(window, cx, format!("Connected to {ip}:{port}"));
                     app.refresh_devices(window, cx);
+                }
+                Err(e) if ip == "127.0.0.1" => {
+                    app.error(window, cx, format!("{e}. Check that the emulator's adb (debugging) setting is on."))
                 }
                 Err(e) => app.error(
                     window,

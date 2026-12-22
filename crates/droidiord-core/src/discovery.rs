@@ -146,6 +146,60 @@ pub async fn discover(timeout: Duration) -> Result<Vec<DiscoveredDevice>> {
         .map_err(|e| Error::Other(format!("discovery task: {e}")))?
 }
 
+/// Default adb ports of Android emulators and WSA on this PC.
+/// shortcut: the first instances only (MuMu steps by 32, BlueStacks and LDPlayer by 2); add more
+/// when people run several at once.
+const LOCAL_PORTS: &[(u16, &str)] = &[
+    (58526, "Windows Subsystem for Android"),
+    (6520, "Google Play Games developer emulator"),
+    (16384, "MuMu Player"),
+    (16416, "MuMu Player 2"),
+    (5555, "BlueStacks or LDPlayer"),
+    (5557, "BlueStacks or LDPlayer 2"),
+    (5559, "BlueStacks or LDPlayer 3"),
+    (62001, "Nox Player"),
+    (21503, "MEmu"),
+];
+
+/// adb already lists the target on this PC's `port`: as `127.0.0.1:port` or `localhost:port`, or,
+/// for an SDK emulator, by its console port as `emulator-<port - 1>`.
+pub fn listed_locally(port: u16, devices: &[adb::Device]) -> bool {
+    let console = format!("emulator-{}", port.saturating_sub(1));
+    devices.iter().any(|d| {
+        d.serial == console || d.serial == format!("127.0.0.1:{port}") || d.serial == format!("localhost:{port}")
+    })
+}
+
+/// Emulators and WSA on this PC that accept `adb connect`: the default ports that are open and
+/// that adb does not list yet. Only opens and closes a TCP socket per port; ports adb already
+/// holds are skipped so a running emulator never sees a stray connection.
+pub async fn local_targets(devices: Vec<adb::Device>) -> Vec<DiscoveredDevice> {
+    let mut probes = tokio::task::JoinSet::new();
+    for &(port, name) in LOCAL_PORTS.iter().filter(|(port, _)| !listed_locally(*port, &devices)) {
+        probes.spawn(async move {
+            let socket = tokio::net::TcpStream::connect(("127.0.0.1", port));
+            let open = tokio::time::timeout(Duration::from_millis(300), socket).await.is_ok_and(|r| r.is_ok());
+            open.then(|| DiscoveredDevice {
+                name: name.to_string(),
+                host: "localhost".to_string(),
+                ip: "127.0.0.1".to_string(),
+                port,
+                kind: "local".to_string(),
+            })
+        });
+    }
+    let mut found: Vec<_> = probes.join_all().await.into_iter().flatten().collect();
+    found.sort_by_key(|d| d.port);
+    found
+}
+
+/// WSA-Next (github.com/wesmar/wsa-next) sits in its default folder. We only detect it: it is
+/// never downloaded or installed for the user.
+pub fn wsa_next_installed() -> bool {
+    std::env::var_os("ProgramFiles")
+        .is_some_and(|dir| std::path::Path::new(&dir).join("WSA-Next").join("WSA-Next.exe").is_file())
+}
+
 fn random_token(len: usize) -> String {
     use rand::RngExt;
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
@@ -307,5 +361,21 @@ mod tests {
         let v4: IpAddr = "192.168.1.9".parse().unwrap();
         assert_eq!(pick_ipv4([v6, v4]), Some(v4));
         assert_eq!(pick_ipv4([v6]), Some(v6));
+    }
+
+    #[test]
+    fn local_ports_already_in_adb_are_skipped() {
+        let device = |serial: &str| adb::Device {
+            serial: serial.to_string(),
+            state: "device".to_string(),
+            connection: "usb".to_string(),
+            model: None,
+        };
+        let devices = [device("emulator-5554"), device("127.0.0.1:58526"), device("localhost:16384")];
+        assert!(listed_locally(5555, &devices));
+        assert!(listed_locally(58526, &devices));
+        assert!(listed_locally(16384, &devices));
+        assert!(!listed_locally(5557, &devices));
+        assert!(!listed_locally(6520, &[]));
     }
 }

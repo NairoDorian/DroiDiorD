@@ -25,6 +25,11 @@ impl Device {
     pub fn is_wireless(&self) -> bool {
         self.connection == "tcpip"
     }
+
+    /// An emulator or WSA running on this PC (SDK emulator serial or a loopback address).
+    pub fn is_on_this_pc(&self) -> bool {
+        ["emulator-", "127.0.0.1:", "localhost:"].iter().any(|prefix| self.serial.starts_with(prefix))
+    }
 }
 
 /// Resolve the adb binary, falling back to `adb` on `PATH`.
@@ -331,9 +336,11 @@ emulator-5554          unauthorized transport_id:3
         assert_eq!(list[1].connection, "tcpip");
         assert_eq!(list[1].model.as_deref(), Some("Pixel 8 Pro"));
         assert!(list[1].is_wireless());
+        assert!(!list[1].is_on_this_pc());
 
         assert_eq!(list[2].serial, "emulator-5554");
         assert_eq!(list[2].state, "unauthorized");
         assert!(!list[2].is_online());
+        assert!(list[2].is_on_this_pc());
     }
 }

@@ -517,3 +517,21 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   warnings in the session log.
 - Research on running Android without a phone (SDK emulator, WSA-Next, WSA community builds,
   apksim and others) is in `docs/research/NO-PHONE-ANDROID.md`, with an ordered plan.
+
+## Progress 2026-12-22 (Android emulators and WSA on this PC)
+- The device list now offers "Connect" for Android targets already running on this PC. At start,
+  on Refresh and on a LAN scan, `discovery::local_targets` opens and closes one TCP socket on each
+  default adb port: 58526 (Windows Subsystem for Android, including WSA-Next), 6520 (Google Play
+  Games developer emulator), 16384 and 16416 (MuMu Player), 5555, 5557 and 5559 (BlueStacks,
+  LDPlayer), 62001 (Nox) and 21503 (MEmu). Ports adb already lists (`127.0.0.1:port`,
+  `localhost:port`, or an SDK emulator's `emulator-<port - 1>`) are skipped, so a running emulator
+  never sees a stray connection.
+- WSA-Next is only detected (`%ProgramFiles%\WSA-Next\WSA-Next.exe`). When it is installed but its
+  adb port is closed, the device list says to run `WSA-Next developer-mode on` and press Refresh.
+  The app never downloads or installs WSA-Next or any emulator.
+- Emulators and loopback targets get a "PC" chip instead of "USB" or "Wi-Fi", and are not offered
+  the USB-to-Wi-Fi switch.
+- Checked on the SDK emulator (debug build) with a stand-in listener on port 6520: the offer
+  appeared, `emulator-5554`'s port 5555 was not probed, Connect added `127.0.0.1:6520` (offline,
+  as the stand-in speaks no adb), the offer then disappeared, and after the listener stopped a
+  Refresh showed no offer. No real WSA, MuMu, BlueStacks or LDPlayer was tested.
