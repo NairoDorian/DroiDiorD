@@ -63,32 +63,6 @@ impl Tray {
     }
 }
 
-/// The icon's pixels, RGBA: a phone on a round badge in the app's accent colour.
-fn icon_rgba(size: u32) -> Vec<u8> {
-    const ACCENT: [u8; 4] = [0x38, 0xbd, 0xf8, 0xff];
-    const BODY: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
-    const SCREEN: [u8; 4] = [0x0f, 0x17, 0x2a, 0xff];
-    let s = size as f32;
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = ((x as f32 + 0.5) / s, (y as f32 + 0.5) / s);
-            let in_box = |l: f32, t: f32, r: f32, b: f32| fx >= l && fx <= r && fy >= t && fy <= b;
-            let pixel = if in_box(0.40, 0.27, 0.60, 0.70) {
-                SCREEN
-            } else if in_box(0.34, 0.18, 0.66, 0.82) {
-                BODY
-            } else if (fx - 0.5).powi(2) + (fy - 0.5).powi(2) <= 0.25 {
-                ACCENT
-            } else {
-                [0, 0, 0, 0]
-            };
-            out.extend_from_slice(&pixel);
-        }
-    }
-    out
-}
-
 #[cfg(windows)]
 mod imp {
     use super::{TrayAction, TrayDevice};
@@ -120,7 +94,7 @@ mod imp {
             ])
             .map_err(|e| format!("the tray menu: {e}"))?;
             let icon =
-                Icon::from_rgba(super::icon_rgba(SIZE), SIZE, SIZE).map_err(|e| format!("the tray icon: {e}"))?;
+                Icon::from_rgba(brand::icon_rgba(SIZE), SIZE, SIZE).map_err(|e| format!("the tray icon: {e}"))?;
 
             let on_click = actions.clone();
             TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -210,7 +184,7 @@ impl DroidApp {
             _ => None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let title = format!("{} {}", brand::NAME, env!("CARGO_PKG_VERSION"));
+        let title = format!("{} {}", brand::NAME, env!("BUILD_VERSION"));
         match Tray::new(&title, tx) {
             Ok(tray) => {
                 self.tray = Some(tray);
@@ -281,18 +255,5 @@ impl DroidApp {
             }
         }
         cx.notify();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn icon_is_a_badge_with_clear_corners() {
-        let rgba = super::icon_rgba(32);
-        assert_eq!(rgba.len(), 32 * 32 * 4);
-        let at = |x: usize, y: usize| &rgba[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
-        assert_eq!(at(0, 0)[3], 0, "corners stay transparent");
-        assert_eq!(at(16, 2), [0x38, 0xbd, 0xf8, 0xff], "badge in the accent colour");
-        assert_eq!(at(16, 16), [0x0f, 0x17, 0x2a, 0xff], "the phone's screen in the middle");
     }
 }

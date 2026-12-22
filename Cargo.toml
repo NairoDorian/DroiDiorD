@@ -13,7 +13,8 @@ members = [
 default-members = ["apps/droidiord"]
 
 [workspace.package]
-version = "0.1.0"
+# Not the app's version: that is 0.0.N, N the commit's number, stamped by apps/droidiord/build.rs.
+version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/NairoDorian/DroiDiorD"

@@ -3,7 +3,7 @@
 //! ```text
 //! cargo xtask setup                 auto-install: toolchain check, scrcpy + adb, git hook
 //! cargo xtask gate [--hook]         fmt --check, clippy -D warnings, tests
-//! cargo xtask release --lane L      build, zip, SHA-256, sign (if a key is set), <lane>.json
+//! cargo xtask release --lane L      build, zip, SHA-256, sign (if a key is set), <lane>.json; version 0.0.N
 //! cargo xtask release-keygen DIR    new Ed25519 release key (secret in DIR, public into the app)
 //! cargo xtask release-sign FILE --lane L --commit C --time T
 //! cargo xtask install-dev           release build installed for this user (local lane)
@@ -377,6 +377,8 @@ fn release(args: &[String]) -> Result<()> {
     }
     let commit = output("git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
     let time = output("git", &["show", "-s", "--format=%ct", "HEAD"]).unwrap_or_else(|| "0".into());
+    // The version is 0.0.N, N the commit's number, as the app's build.rs counts it.
+    let number = output("git", &["rev-list", "--count", "HEAD"]).unwrap_or_else(|| "0".into());
     let target = target_triple();
     run(
         "cargo",
@@ -385,6 +387,7 @@ fn release(args: &[String]) -> Result<()> {
             (brand::env("LANE").as_str(), &lane),
             (brand::env("COMMIT").as_str(), &commit),
             (brand::env("COMMIT_TIME").as_str(), &time),
+            (brand::env("COMMIT_NUMBER").as_str(), &number),
         ],
     )?;
 
@@ -412,22 +415,22 @@ fn release(args: &[String]) -> Result<()> {
     let bytes = std::fs::read(&zip_path)?;
     let time: i64 = time.parse().unwrap_or(0);
     let signature_name = format!("{zip_name}.minisig");
-    match std::env::var(brand::env("RELEASE_KEY")) {
-        Ok(key_path) => {
-            let signature =
-                sign_bytes(&bytes, Path::new(&key_path), &verify::trusted_comment(&zip_name, &lane, &commit, time))?;
+    // The release workflow builds without the key and signs in a step of its own (`release-sign`).
+    match release_key()? {
+        Some(key) => {
+            let signature = sign_bytes(&bytes, &key, &verify::trusted_comment(&zip_name, &lane, &commit, time))?;
             std::fs::write(out_dir.join(&signature_name), signature)?;
         }
-        Err(_) => {
+        None => {
             println!(
-                "{} is not set: the release is unsigned and installed apps will refuse it.",
+                "{} is not set: the release is unsigned until `cargo xtask release-sign` signs it.",
                 brand::env("RELEASE_KEY")
             )
         }
     }
     let manifest = Manifest {
         lane: lane.clone(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: format!("0.0.{number}"),
         commit,
         time,
         notes: String::new(),
@@ -444,9 +447,20 @@ fn release(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn sign_bytes(bytes: &[u8], key_path: &Path, comment: &str) -> Result<String> {
-    let secret =
-        minisign::SecretKeyBox::from_string(&std::fs::read_to_string(key_path)?)?.into_unencrypted_secret_key()?;
+/// The release key from `{ENV_PREFIX}_RELEASE_KEY`: the key itself (a CI secret, which then never
+/// touches the disk) or the path of the file `release-keygen` wrote.
+fn release_key() -> Result<Option<String>> {
+    let Some(value) = brand::env_var("RELEASE_KEY") else { return Ok(None) };
+    if value.trim_start().starts_with("untrusted comment:") {
+        return Ok(Some(value));
+    }
+    let text = std::fs::read_to_string(&value)
+        .with_context(|| format!("{} names no readable key file", brand::env("RELEASE_KEY")))?;
+    Ok(Some(text))
+}
+
+fn sign_bytes(bytes: &[u8], key: &str, comment: &str) -> Result<String> {
+    let secret = minisign::SecretKeyBox::from_string(key)?.into_unencrypted_secret_key()?;
     let signature = minisign::sign(
         None,
         &secret,
@@ -497,11 +511,10 @@ fn release_sign(args: &[String]) -> Result<()> {
     let lane = flag(args, "--lane").ok_or_else(|| anyhow!("--lane is required"))?;
     let commit = flag(args, "--commit").ok_or_else(|| anyhow!("--commit is required"))?;
     let time: i64 = flag(args, "--time").ok_or_else(|| anyhow!("--time is required"))?.parse()?;
-    let key = std::env::var(brand::env("RELEASE_KEY"))
-        .with_context(|| format!("set {} to the secret key file", brand::env("RELEASE_KEY")))?;
+    let key =
+        release_key()?.ok_or_else(|| anyhow!("set {} to the secret key or its file", brand::env("RELEASE_KEY")))?;
     let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let signature =
-        sign_bytes(&std::fs::read(&file)?, Path::new(&key), &verify::trusted_comment(&name, &lane, &commit, time))?;
+    let signature = sign_bytes(&std::fs::read(&file)?, &key, &verify::trusted_comment(&name, &lane, &commit, time))?;
     let out = PathBuf::from(format!("{}.minisig", file.display()));
     std::fs::write(&out, signature)?;
     println!("wrote {}", out.display());

@@ -4,7 +4,7 @@ use droidiord_update::BuildFacts;
 
 pub fn facts() -> BuildFacts {
     BuildFacts {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: env!("BUILD_VERSION").to_string(),
         lane: env!("BUILD_LANE").to_string(),
         commit: env!("BUILD_COMMIT").to_string(),
         time: env!("BUILD_COMMIT_TIME").parse().unwrap_or(0),
@@ -12,7 +12,7 @@ pub fn facts() -> BuildFacts {
     }
 }
 
-/// `0.1.0 · Nightly · 1a2b3c4d5`
+/// `0.0.42 · Nightly · 1a2b3c4d5`
 pub fn describe(facts: &BuildFacts) -> String {
     format!("{} · {} · {}", facts.version, droidiord_update::lane_name(&facts.lane), facts.short_commit())
 }

@@ -1,0 +1,111 @@
+# The release lanes (design from NodeVibeCode's Noodle):
+#   dev      every main commit whose ci passed   -> release tag lane-dev (rolling, pre-release)
+#   nightly  03:00 UTC daily                     -> lane-nightly
+#   weekly   Mondays 03:30 UTC                   -> lane-weekly
+#   stable   a pushed tag v0.0.N                 -> release v0.0.N, marked latest
+# The version is 0.0.N, N the number of the commit built; a stable tag must name its own commit's
+# number.
+#
+# Nothing publishes until the repository variable DROIDIORD_PUBLISH is "true". Also needed: the
+# secret DROIDIORD_RELEASE_KEY (the text of the file `cargo xtask release-keygen` wrote). Optional:
+# the variable DROIDIORD_RELEASES_REPO and the secret DROIDIORD_RELEASES_TOKEN, to publish to
+# another repository than this one; installed apps download from it, so it must be public.
+#
+# The build runs without the key; a step of its own signs, and only that step reads the secret,
+# which goes from the environment to the signer and never to a file.
+# Other people's actions are pinned to the exact commit of a release (named beside it).
+name: lanes
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * *"
+    - cron: "30 3 * * 1"
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      lane:
+        type: choice
+        options: [dev, nightly, weekly, stable]
+        default: dev
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: >-
+      vars.DROIDIORD_PUBLISH == 'true' && (github.event_name != 'workflow_run' || (
+        github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    runs-on: windows-latest
+    timeout-minutes: 90
+    environment: release
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A ci run names its commit; the other events build what they were started on.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - name: Pick the lane
+        id: lane
+        run: |
+          case "${{ github.event_name }}" in
+            workflow_dispatch) lane="${{ inputs.lane }}" ;;
+            push) lane=stable ;;
+            schedule) if [ "${{ github.event.schedule }}" = "30 3 * * 1" ]; then lane=weekly; else lane=nightly; fi ;;
+            *) lane=dev ;;
+          esac
+          echo "lane=$lane" >> "$GITHUB_OUTPUT"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lanes
+      - name: Build, zip, write the manifest (unsigned)
+        run: cargo xtask release --lane "${{ steps.lane.outputs.lane }}"
+      - name: Sign (the release key is read here only)
+        env:
+          DROIDIORD_RELEASE_KEY: ${{ secrets.DROIDIORD_RELEASE_KEY }}
+          LANE: ${{ steps.lane.outputs.lane }}
+        run: |
+          if [ -z "$DROIDIORD_RELEASE_KEY" ]; then
+            echo "::error::the DROIDIORD_RELEASE_KEY secret is not set: installed apps refuse unsigned builds"
+            exit 1
+          fi
+          out="target/release-out/$LANE"
+          manifest="$out/$LANE.json"
+          commit=$(jq -r .commit "$manifest")
+          time=$(jq -r .time "$manifest")
+          for file in $(jq -r '.assets[].file' "$manifest"); do
+            cargo xtask release-sign "$out/$file" --lane "$LANE" --commit "$commit" --time "$time"
+          done
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.DROIDIORD_RELEASES_TOKEN || github.token }}
+          GH_REPO: ${{ vars.DROIDIORD_RELEASES_REPO || github.repository }}
+          LANE: ${{ steps.lane.outputs.lane }}
+        run: |
+          out="target/release-out/$LANE"
+          version=$(jq -r .version "$out/$LANE.json")
+          if [ "$LANE" = stable ]; then
+            tag="v$version"
+            if [ "${{ github.event_name }}" = push ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+              echo "::error::the tag $GITHUB_REF_NAME is on commit $version: tag that commit v$version"
+              exit 1
+            fi
+            gh release create "$tag" "$out"/* --target "$GITHUB_SHA" --title "$tag" --latest
+          else
+            # A rolling lane keeps one release: delete and recreate it.
+            tag="lane-$LANE"
+            gh release delete "$tag" --yes --cleanup-tag || true
+            gh release create "$tag" "$out"/* --target "${{ github.event.workflow_run.head_sha || github.sha }}" \
+              --title "$LANE lane, $version" --prerelease --latest=false
+          fi

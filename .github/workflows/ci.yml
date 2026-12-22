@@ -1,0 +1,30 @@
+# The gate on every push to main and every pull request: the repository's rules, rustfmt, clippy
+# with -D warnings, and every test, on Windows (the main target). Same command as the local gate.
+# Other people's actions are pinned to the exact commit of a release (named beside it).
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gate:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The build's version is 0.0.N, N the commit's number: the whole history is counted.
+          fetch-depth: 0
+      # Installs the dated nightly named in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo xtask gate

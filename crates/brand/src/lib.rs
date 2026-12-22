@@ -5,6 +5,9 @@
 //! uses these constants, so on-disk paths, the install, the update channel and
 //! environment variables all follow.
 
+mod icon;
+pub use icon::{icon_ico, icon_rgba};
+
 /// Display name: window titles, messages, shortcuts, folder names.
 pub const NAME: &str = "DroiDiorD";
 /// Lower-case identifier: executable stem, file names, release assets.

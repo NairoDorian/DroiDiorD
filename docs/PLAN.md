@@ -54,7 +54,7 @@ session notes, so this file is the plan.
 | `xtask` | setup, gate, release, release-keygen, release-sign, install-dev, repos, bump. |
 | Gates | `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace`: green. |
 | Release key | None yet: `crates/droidiord-update/release-keys.pub` is empty, so update installs are refused by design until `cargo xtask release-keygen` runs. |
-| CI lanes | `../.github/workflows/droidiord-*.yml`; publishing runs only when the repository variable `DROIDIORD_PUBLISH` is `true`. Releases must live in a public repository (default `NairoDorian/DroiDiorD`) for installed apps to download them. |
+| CI lanes | `.github/workflows/ci.yml` and `lanes.yml` (moved into this repository 2026-12-22); publishing runs only when the repository variable `DROIDIORD_PUBLISH` is `true`. Releases must live in a public repository (default `NairoDorian/DroiDiorD`) for installed apps to download them. |
 
 ### Parity with OMEGUI
 
@@ -439,3 +439,20 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - Checked in the app: tray left clicks (posted to tray-icon's own window) hid and showed the main
   window four times in a row. Not checked: the right-click menu itself (Mirror, Quit), and a dark menu
   (Noodle's undocumented uxtheme ordinals were left out).
+
+## Progress 2026-12-22 (release pipeline)
+- Workflows live in this repository now: `.github/workflows/ci.yml` (the gate on pushes to main, pull
+  requests and by hand) and `lanes.yml` (dev, nightly, weekly, stable). They were in the old OMEGUI
+  folder and never ran. Actions are pinned to release commits: checkout v7.0.1, rust-cache v2.9.3.
+- The lanes build without the key and sign in a step of their own; only that step reads the
+  `DROIDIORD_RELEASE_KEY` secret, which `cargo xtask` takes from the environment as the key text (a
+  key file path still works locally), so it never lands on disk. Publishing still needs the
+  `DROIDIORD_PUBLISH` variable set to `true`; it defaults to this repository with the run's token.
+- The version is `0.0.N`, N the commit's number (git's count to HEAD; `DROIDIORD_COMMIT_NUMBER`
+  overrides it), stamped by `apps/droidiord/build.rs` and written into the lane manifest. The Cargo
+  workspace version is 0.0.0 and is not shown. A stable tag must be `v0.0.N` of its own commit.
+- Windows executable: icon (16 to 256 px) and version resource (product, publisher, file version)
+  through `embed-resource`. The icon is drawn in code (`brand::icon_rgba`, now 4x4 supersampled) and
+  written as an `.ico` at build time (`brand::icon_ico`), so the tray, window, taskbar and file share it.
+- Checked: a debug build shows version 0.0.9, publisher and an embedded icon in its file properties.
+  Not checked: the workflows on GitHub before this push; the lanes have never published.
