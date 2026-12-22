@@ -1,0 +1,209 @@
+//! The optional companion app: tier 2 of the phone integration (source in `android/companion`, built by
+//! `cargo xtask companion`). Installed from the PC only when the user asks. With notification access, which
+//! the PC grants over adb with no tap on the phone, it dismisses notifications, presses their buttons and
+//! sends replies: things plain adb cannot do. Calls go through `am broadcast` to a receiver that only the
+//! adb shell may call (`android.permission.DUMP`), so it opens no socket and no other app can use it.
+
+use crate::device::{adb_checked, run_shell};
+use crate::error::{Error, Result};
+use crate::files::sh_quote;
+use crate::notifications::PhoneNotification;
+
+const APK: &[u8] = include_bytes!("../assets/companion.apk");
+/// The APK's version code. Bump it with every change to `android/companion`; older installs are replaced.
+pub const VERSION: u32 = 1;
+pub const PACKAGE: &str = "deskhelper.companion";
+const LISTENER: &str = "deskhelper.companion/deskhelper.companion.Listener";
+const NOT_INSTALLED: &str = "the companion app is not installed";
+
+/// The installed companion's version code; `None` when it is not installed.
+pub async fn installed_version(serial: &str) -> Result<Option<u32>> {
+    let out = run_shell(serial, &format!("pm list packages --show-versioncode {PACKAGE}")).await?;
+    Ok(parse_version(&out))
+}
+
+/// `package:deskhelper.companion versionCode:1` (the filter also matches longer names).
+fn parse_version(out: &str) -> Option<u32> {
+    out.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("package:")?.strip_prefix(PACKAGE)?;
+        rest.trim().strip_prefix("versionCode:")?.trim().parse().ok()
+    })
+}
+
+/// Installs (or updates) the companion and turns on its notification access.
+pub async fn install(serial: &str) -> Result<()> {
+    let local = crate::paths::data_dir().join("companion.apk");
+    tokio::fs::write(&local, APK).await?;
+    let path = local.to_string_lossy().into_owned();
+    let out = match adb_checked(serial, &["install", "-r", &path]).await {
+        // Signed on another machine, or newer: it keeps no data, so replace it.
+        Err(e)
+            if ["INSTALL_FAILED_UPDATE_INCOMPATIBLE", "INSTALL_FAILED_VERSION_DOWNGRADE"]
+                .iter()
+                .any(|code| e.to_string().contains(code)) =>
+        {
+            adb_checked(serial, &["uninstall", PACKAGE]).await?;
+            adb_checked(serial, &["install", &path]).await?
+        }
+        other => other?,
+    };
+    if !out.contains("Success") {
+        return Err(Error::other(format!("could not install the companion app: {}", out.trim())));
+    }
+    let granted = run_shell(serial, &format!("cmd notification allow_listener {LISTENER}")).await?;
+    if !granted.trim().is_empty() {
+        return Err(Error::other(format!("could not turn on notification access: {}", granted.trim())));
+    }
+    Ok(())
+}
+
+pub async fn uninstall(serial: &str) -> Result<()> {
+    adb_checked(serial, &["uninstall", PACKAGE]).await.map(drop)
+}
+
+/// What the companion added to a read of the notifications.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Not installed: the list comes from `dumpsys`, read-only.
+    #[default]
+    Absent,
+    /// Installed with notification access: buttons, replies and dismiss work.
+    Active,
+    /// Installed but failing (notification access turned off, say); `dumpsys` stands in.
+    Broken(String),
+}
+
+/// The current notifications, newest first, group headers left out: from the companion with their
+/// buttons when it runs, else from `dumpsys` alone.
+pub async fn read_notifications(serial: &str) -> (Result<Vec<PhoneNotification>>, Status) {
+    let (answer, dump) = tokio::join!(call(serial, "list", ""), crate::notifications::list(serial));
+    let json = match answer {
+        Ok(json) => json,
+        Err(e) if e.to_string() == NOT_INSTALLED => return (dump, Status::Absent),
+        Err(e) => return (dump, Status::Broken(e.to_string())),
+    };
+    match serde_json::from_str::<Vec<PhoneNotification>>(&json) {
+        Ok(mut list) => {
+            if let Ok(dump) = &dump {
+                fill_from_dump(&mut list, dump);
+            }
+            (Ok(crate::notifications::newest_first(list)), Status::Active)
+        }
+        Err(e) => (dump, Status::Broken(format!("its list did not parse: {e}"))),
+    }
+}
+
+/// Android 15 hides "sensitive" notification text (and button titles) from listeners like the companion;
+/// `dumpsys --noredact` over adb still shows it, so take text and titles from there, matched by key.
+fn fill_from_dump(list: &mut [PhoneNotification], dump: &[PhoneNotification]) {
+    for n in list {
+        let Some(d) = dump.iter().find(|d| d.key == n.key) else { continue };
+        n.title.clone_from(&d.title);
+        n.text.clone_from(&d.text);
+        for (action, seen) in n.actions.iter_mut().zip(&d.actions) {
+            action.title.clone_from(&seen.title);
+        }
+    }
+}
+
+pub async fn dismiss(serial: &str, key: &str) -> Result<()> {
+    call(serial, "dismiss", &format!(" --es key {}", sh_quote(key))).await.map(drop)
+}
+
+/// Presses the notification's button `index`.
+pub async fn press(serial: &str, key: &str, index: usize) -> Result<()> {
+    call(serial, "action", &format!(" --es key {} --ei index {index}", sh_quote(key))).await.map(drop)
+}
+
+/// Sends `text` through the notification's reply button `index`.
+pub async fn reply(serial: &str, key: &str, index: usize, text: &str) -> Result<()> {
+    let extras = format!(" --es key {} --ei index {index} --es text {}", sh_quote(key), sh_quote(text));
+    call(serial, "reply", &extras).await.map(drop)
+}
+
+async fn call(serial: &str, command: &str, extras: &str) -> Result<String> {
+    // -f 32 (FLAG_INCLUDE_STOPPED_PACKAGES): reaches the app before anything has started it.
+    let out = run_shell(serial, &format!("am broadcast -f 32 -n {PACKAGE}/.Commands -a {command}{extras}")).await?;
+    parse_result(&out)
+}
+
+/// `am broadcast` ends with `Broadcast completed: result=N, data="…"`: 1 and the answer, or 0 and an
+/// error. 0 with no data means no receiver: the app is not installed.
+fn parse_result(out: &str) -> Result<String> {
+    let (_, tail) = out
+        .split_once("Broadcast completed: result=")
+        .ok_or_else(|| Error::other(format!("no answer from the companion app: {}", out.trim())))?;
+    let code: String = tail.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+    let data = tail.split_once("data=\"").map(|(_, d)| d.trim_end().strip_suffix('"').unwrap_or(d)).unwrap_or("");
+    match code.as_str() {
+        "1" => Ok(data.to_string()),
+        "0" if data.is_empty() => Err(Error::other(NOT_INSTALLED)),
+        _ => {
+            Err(Error::other(if data.is_empty() { format!("the companion app answered {code}") } else { data.into() }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embeds_an_apk() {
+        assert!(APK.starts_with(b"PK"), "assets/companion.apk is not a zip; run `cargo xtask companion`");
+    }
+
+    #[test]
+    fn reads_the_installed_version() {
+        assert_eq!(parse_version("package:deskhelper.companion versionCode:3\r\n"), Some(3));
+        assert_eq!(parse_version("package:deskhelper.companionx versionCode:9\n"), None);
+        assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn reads_broadcast_answers() {
+        let ok = "Broadcasting: Intent { act=list flg=0x400020 cmp=deskhelper.companion/.Commands }\n\
+                  Broadcast completed: result=1, data=\"[{\"key\":\"a\"}]\"\n";
+        assert_eq!(parse_result(ok).unwrap(), "[{\"key\":\"a\"}]");
+        let off = "Broadcast completed: result=0, data=\"notification access is off\"";
+        assert_eq!(parse_result(off).unwrap_err().to_string(), "notification access is off");
+        let missing = "Broadcasting: Intent { act=list }\nBroadcast completed: result=0\n";
+        assert_eq!(parse_result(missing).unwrap_err().to_string(), NOT_INSTALLED);
+        assert!(parse_result("Error: no such thing").is_err());
+    }
+
+    #[test]
+    fn parses_the_companion_list() {
+        let json = r#"[{"key":"0|com.chat|5|null|10100","package":"com.chat","title":"Ana","text":"Lunch?",
+            "whenMs":1766390000000,"ongoing":false,"groupSummary":false,
+            "actions":[{"title":"Reply","reply":true},{"title":"Mark as read","reply":false}]},
+            {"key":"g","package":"com.chat","title":"","text":"","ongoing":false,"groupSummary":true,"actions":[]}]"#;
+        let list: Vec<PhoneNotification> = serde_json::from_str(json).unwrap();
+        let list = crate::notifications::newest_first(list);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].when_ms, Some(1766390000000));
+        assert!(list[0].actions[0].reply && !list[0].actions[1].reply);
+        assert_eq!(list[0].actions[1].title, "Mark as read");
+    }
+
+    #[test]
+    fn takes_hidden_text_and_titles_from_dumpsys() {
+        let action = |title: &str, reply| crate::notifications::NotificationAction { title: title.into(), reply };
+        let mut list = vec![PhoneNotification {
+            key: "k".into(),
+            text: "Sensitive notification content hidden".into(),
+            actions: vec![action("", false), action("", true)],
+            ..Default::default()
+        }];
+        let dump = [PhoneNotification {
+            key: "k".into(),
+            title: "555-1234".into(),
+            text: "Lunch at noon?".into(),
+            actions: vec![action("Mark as read", false), action("Reply", false)],
+            ..Default::default()
+        }];
+        fill_from_dump(&mut list, &dump);
+        assert_eq!((list[0].title.as_str(), list[0].text.as_str()), ("555-1234", "Lunch at noon?"));
+        assert_eq!(list[0].actions[1], action("Reply", true));
+    }
+}

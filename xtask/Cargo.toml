@@ -1,0 +1,21 @@
+[package]
+name = "xtask"
+description = "DroiDiorD repository tooling: setup (auto-install), gate, release + signing, lanes, reference repos, dependency bumps."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+brand.workspace = true
+droidiord-core.workspace = true
+droidiord-update.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+minisign.workspace = true
+zip = { workspace = true, features = ["deflate"] }
+tokio.workspace = true
+
+[lints]
+workspace = true

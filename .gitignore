@@ -1,0 +1,6 @@
+/target/
+# Signing keys stay out of the repository (companion dev key lives in the app data folder).
+*.jks
+*.keystore
+*.minisign.key
+.env

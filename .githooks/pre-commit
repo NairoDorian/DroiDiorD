@@ -1,0 +1,6 @@
+#!/bin/sh
+# Gate on every commit. A red gate does not refuse the commit (NodeVibeCode's
+# rule); it says what is red so it is fixed before a release.
+cd "$(git rev-parse --show-toplevel)" || exit 0
+cargo xtask gate --hook
+exit 0

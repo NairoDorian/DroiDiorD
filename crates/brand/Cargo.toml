@@ -1,0 +1,10 @@
+[package]
+name = "brand"
+description = "The product name and the identities derived from it (paths, install, update channel, environment variables)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

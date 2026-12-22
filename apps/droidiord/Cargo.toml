@@ -1,0 +1,36 @@
+[package]
+name = "droidiord"
+description = "DroiDiorD: native GPUI desktop app to mirror, control and manage Android devices with scrcpy and adb."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "droidiord"
+path = "src/main.rs"
+
+[dependencies]
+brand.workspace = true
+droidiord-core.workspace = true
+droidiord-update.workspace = true
+droidiord-mirror.workspace = true
+gpui-kit.workspace = true
+tokio.workspace = true
+# Same version GPUI uses: RenderImage is built from image::Frame.
+image = { version = "0.25.10", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true
+
+[build-dependencies]
+brand.workspace = true

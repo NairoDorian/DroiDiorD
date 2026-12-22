@@ -1,0 +1,22 @@
+[package]
+name = "droidiord-mirror"
+description = "DroiDiorD in-app mirroring: scrcpy protocol client and H.264 decoding."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+droidiord-core.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Same version gpui-pre-windows already builds, so no second copy compiles.
+windows = { version = "0.62.2", features = [
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
+
+[lints]
+workspace = true

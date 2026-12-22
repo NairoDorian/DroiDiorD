@@ -1,0 +1,109 @@
+# DroiDiorD — native Rust + GPUI successor of OMEGUI (Tauri + SolidJS).
+# Layering: droidiord-core (no UI) <- droidiord-update, droidiord-mirror (no UI) <- apps/droidiord (GPUI).
+[workspace]
+resolver = "3"
+members = [
+    "apps/droidiord",
+    "crates/droidiord-core",
+    "crates/droidiord-update",
+    "crates/droidiord-mirror",
+    "crates/brand",
+    "xtask",
+]
+default-members = ["apps/droidiord"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/NairoDorian/DroiDiorD"
+authors = ["DroiDiorD contributors"]
+
+[workspace.dependencies]
+droidiord-core = { path = "crates/droidiord-core" }
+droidiord-update = { path = "crates/droidiord-update" }
+droidiord-mirror = { path = "crates/droidiord-mirror" }
+brand = { path = "crates/brand" }
+
+# UI: one dependency re-exporting GPUI (gpui-pre 0.3.16), the platform layer and the
+# styled components. Pinned exactly: GPUI moves only together with gpui-kit (the rule
+# NodeVibeCode settled on, its D-13).
+gpui-kit = "=0.13.0"
+
+# Async runtime for process spawning and stdout/stderr streaming. GPUI's own executor is
+# not tokio, so the core owns a small tokio runtime and the UI awaits its JoinHandles.
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "process", "io-util", "time", "sync", "macros", "fs"] }
+
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+chrono = { version = "0.4.45", features = ["serde"] }
+sha2 = "0.11.3"
+directories = "6.0.0"
+
+# LAN discovery + QR pairing.
+mdns-sd = "0.22.1"
+qrcode = { version = "0.15.0", default-features = false }
+rand = "0.10.2"
+
+# Downloads (scrcpy binaries, app updates). rustls: no system OpenSSL.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+flate2 = "1.1.10"
+tar = "0.4.46"
+
+# Durable storage (presets, device profiles, history, DeX shell). Same schema as OMEGUI.
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+# Release signatures: Ed25519 minisign. Verify in the app, sign in xtask.
+minisign-verify = "0.3.2"
+minisign = "0.11.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+type_complexity = "allow"
+# Building a config by mutating a default reads better than a 12-group literal.
+field_reassign_with_default = "allow"
+# Render functions take window + cx + their own inputs.
+too_many_arguments = "allow"
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+# GPUI is too slow to use unoptimized; these make the debug app smooth without
+# optimizing the whole graph (taken from gpui-kit's own workspace).
+[profile.dev.package]
+resvg = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+gpui-pre = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+gpui-pre-windows = { opt-level = 3 }
+gpui-pre-d3d11 = { opt-level = 3 }
+gpui-pre-wgpu = { opt-level = 3 }
+gpui-pre-sum-tree = { opt-level = 3 }
+png = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+crc32fast = { opt-level = 3 }
+image = { opt-level = 3 }
+libsqlite3-sys = { opt-level = 3 }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+# Line tables go into the PDB beside the exe (Windows), not into the exe: the
+# release job keeps the PDB so crash.log backtraces can be resolved.
+debug = "line-tables-only"
+# Unwind: a panic on a worker thread must not kill every mirror, and the panic
+# hook writes a backtrace to crash.log.
+panic = "unwind"

@@ -1,0 +1,10 @@
+# rust-lld ships inside the toolchain and links the GPUI app much faster than link.exe.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
+
+# `cargo xtask <command>`: setup (auto-install), gate, update, release. See xtask/src/main.rs.
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[future-incompat-report]
+frequency = "always"

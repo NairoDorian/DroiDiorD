@@ -1,0 +1,6 @@
+# Dated nightly, the same one the cousin project NodeVibeCode pins.
+# Advance it with `cargo xtask update` (which re-runs the gates), never by hand alone.
+[toolchain]
+channel = "nightly-2026-12-11"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

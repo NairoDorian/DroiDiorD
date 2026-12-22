@@ -1,0 +1,349 @@
+[
+  {
+    "name": "empty config emits nothing",
+    "config": {},
+    "expected": []
+  },
+  {
+    "name": "common video flags",
+    "config": {
+      "video": { "maxSize": 1024, "bitRate": "8M", "maxFps": 60, "codec": "h264" },
+      "audio": { "enabled": false },
+      "window": { "alwaysOnTop": true }
+    },
+    "expected": [
+      "--max-size=1024",
+      "--video-bit-rate=8M",
+      "--max-fps=60",
+      "--video-codec=h264",
+      "--no-audio",
+      "--always-on-top"
+    ]
+  },
+  {
+    "name": "scrcpy 4.1 codecs vp8/vp9 + encoder + display",
+    "config": {
+      "video": { "codec": "vp9", "encoder": "c2.android.vp9.encoder", "displayId": 2 }
+    },
+    "expected": [
+      "--video-codec=vp9",
+      "--video-encoder=c2.android.vp9.encoder",
+      "--display-id=2"
+    ]
+  },
+  {
+    "name": "no video suppresses all video flags",
+    "config": {
+      "video": { "enabled": false, "maxSize": 1024, "codec": "h265", "printFps": true }
+    },
+    "expected": ["--no-video"]
+  },
+  {
+    "name": "mtk fix merges into codec options",
+    "config": {
+      "video": { "mtkFix": true, "codecOptions": "profile=1,level=2" }
+    },
+    "expected": ["--video-codec-options=i-frame-interval=1,profile=1,level=2"]
+  },
+  {
+    "name": "video extras",
+    "config": {
+      "video": {
+        "crop": "1224:1440:0:0",
+        "angle": 12.5,
+        "orientation": "90",
+        "captureOrientation": "@flip180",
+        "displayOrientation": "270",
+        "videoSource": "camera",
+        "renderFit": "stretched",
+        "backgroundColor": "#000",
+        "minSizeAlignment": 8,
+        "videoBuffer": 50,
+        "noPlayback": true,
+        "printFps": true,
+        "noDownsizeOnError": true,
+        "ignoreEncoderConstraints": true,
+        "renderDriver": "direct3d",
+        "noMipmaps": true
+      }
+    },
+    "expected": [
+      "--crop=1224:1440:0:0",
+      "--angle=12.5",
+      "--orientation=90",
+      "--capture-orientation=@flip180",
+      "--display-orientation=270",
+      "--video-source=camera",
+      "--render-fit=stretched",
+      "--background-color=#000",
+      "--min-size-alignment=8",
+      "--video-buffer=50",
+      "--no-video-playback",
+      "--print-fps",
+      "--no-downsize-on-error",
+      "--ignore-video-encoder-constraints",
+      "--render-driver=direct3d",
+      "--no-mipmaps"
+    ]
+  },
+  {
+    "name": "audio full",
+    "config": {
+      "audio": {
+        "codec": "aac",
+        "encoder": "c2.android.aac.encoder",
+        "source": "playback",
+        "bitRate": "192K",
+        "audioBuffer": 80,
+        "outputBuffer": 20,
+        "codecOptions": "bitrate-mode=2",
+        "dup": true,
+        "noPlayback": true,
+        "requireAudio": true
+      }
+    },
+    "expected": [
+      "--audio-codec=aac",
+      "--audio-encoder=c2.android.aac.encoder",
+      "--audio-source=playback",
+      "--audio-bit-rate=192K",
+      "--audio-buffer=80",
+      "--audio-output-buffer=20",
+      "--audio-codec-options=bitrate-mode=2",
+      "--audio-dup",
+      "--no-audio-playback",
+      "--require-audio"
+    ]
+  },
+  {
+    "name": "control full",
+    "config": {
+      "control": {
+        "otg": true,
+        "keyboard": "uhid",
+        "mouse": "aoa",
+        "gamepad": "uhid",
+        "mouseBind": "bhsn:++++",
+        "noMouseHover": true,
+        "noKeyRepeat": true,
+        "preferText": true,
+        "rawKeyEvents": true,
+        "shortcutMod": "lctrl,lsuper",
+        "noClipboardAutosync": true,
+        "legacyPaste": true,
+        "pushTarget": "/sdcard/Movies/"
+      }
+    },
+    "expected": [
+      "--otg",
+      "--keyboard=uhid",
+      "--mouse=aoa",
+      "--gamepad=uhid",
+      "--mouse-bind=bhsn:++++",
+      "--no-mouse-hover",
+      "--no-key-repeat",
+      "--prefer-text",
+      "--raw-key-events",
+      "--shortcut-mod=lctrl,lsuper",
+      "--no-clipboard-autosync",
+      "--legacy-paste",
+      "--push-target=/sdcard/Movies/"
+    ]
+  },
+  {
+    "name": "no control suppresses input modes",
+    "config": {
+      "control": { "noControl": true, "keyboard": "uhid", "mouse": "uhid", "otg": true }
+    },
+    "expected": ["--no-control"]
+  },
+  {
+    "name": "device + window",
+    "config": {
+      "device": {
+        "stayAwake": true,
+        "turnScreenOff": true,
+        "showTouches": true,
+        "powerOffOnClose": true,
+        "keepActive": true,
+        "screenOffTimeout": 300,
+        "noPowerOn": true,
+        "noCleanup": true,
+        "disableScreensaver": true
+      },
+      "window": {
+        "title": "My Phone",
+        "borderless": true,
+        "alwaysOnTop": true,
+        "fullscreen": true,
+        "noWindowAspectRatioLock": true,
+        "x": 100,
+        "y": -20,
+        "width": 800,
+        "height": 600
+      }
+    },
+    "expected": [
+      "--stay-awake",
+      "--turn-screen-off",
+      "--show-touches",
+      "--power-off-on-close",
+      "--keep-active",
+      "--screen-off-timeout=300",
+      "--no-power-on",
+      "--no-cleanup",
+      "--disable-screensaver",
+      "--window-title=My Phone",
+      "--window-borderless",
+      "--always-on-top",
+      "--fullscreen",
+      "--no-window-aspect-ratio-lock",
+      "--window-x=100",
+      "--window-y=-20",
+      "--window-width=800",
+      "--window-height=600"
+    ]
+  },
+  {
+    "name": "no window suppresses window flags",
+    "config": {
+      "window": { "noWindow": true, "title": "x", "fullscreen": true, "width": 10 }
+    },
+    "expected": ["--no-window"]
+  },
+  {
+    "name": "new display with separate dpi",
+    "config": {
+      "app": { "newDisplay": "1920x1080", "displayDpi": 240, "startApp": "+org.mozilla.firefox" }
+    },
+    "expected": ["--new-display=1920x1080/240", "--start-app=+org.mozilla.firefox"]
+  },
+  {
+    "name": "new display keeps embedded dpi",
+    "config": { "app": { "newDisplay": "1920x1080/420", "displayDpi": 240 } },
+    "expected": ["--new-display=1920x1080/420"]
+  },
+  {
+    "name": "bare new display, dpi only, vd flags",
+    "config": {
+      "app": {
+        "newDisplay": "",
+        "displayDpi": 160,
+        "flexDisplay": true,
+        "noVdSystemDecorations": true,
+        "noVdDestroyContent": true,
+        "displayImePolicy": "local"
+      }
+    },
+    "expected": [
+      "--new-display=/160",
+      "--flex-display",
+      "--no-vd-system-decorations",
+      "--no-vd-destroy-content",
+      "--display-ime-policy=local"
+    ]
+  },
+  {
+    "name": "bare new display without dpi",
+    "config": { "app": { "newDisplay": "" } },
+    "expected": ["--new-display"]
+  },
+  {
+    "name": "camera full",
+    "config": {
+      "video": { "videoSource": "camera" },
+      "camera": {
+        "enabled": true,
+        "cameraId": "1",
+        "facing": "front",
+        "size": "1920x1080",
+        "ar": "16:9",
+        "fps": 30,
+        "highSpeed": true,
+        "torch": true,
+        "zoom": 2
+      }
+    },
+    "expected": [
+      "--video-source=camera",
+      "--camera-id=1",
+      "--camera-facing=front",
+      "--camera-size=1920x1080",
+      "--camera-ar=16:9",
+      "--camera-fps=30",
+      "--camera-high-speed",
+      "--camera-torch",
+      "--camera-zoom=2"
+    ]
+  },
+  {
+    "name": "camera options ignored when camera disabled",
+    "config": { "camera": { "enabled": false, "cameraId": "1", "torch": true } },
+    "expected": []
+  },
+  {
+    "name": "capture + connection + misc",
+    "config": {
+      "capture": {
+        "recordPath": "C:/Videos/out.mkv",
+        "recordFormat": "mkv",
+        "recordOrientation": "90",
+        "timeLimit": 120,
+        "noPlayback": true
+      },
+      "connection": {
+        "tcpip": true,
+        "tcpipAddress": "192.168.1.20:5555",
+        "forceAdbForward": true,
+        "tunnelHost": "10.0.0.2",
+        "tunnelPort": 27183,
+        "port": "27183:27199",
+        "killAdbOnClose": true
+      },
+      "misc": {
+        "verbosity": "debug",
+        "pauseOnExit": "if-error",
+        "v4l2Sink": "/dev/video2",
+        "v4l2Buffer": 30
+      }
+    },
+    "expected": [
+      "--record=C:/Videos/out.mkv",
+      "--record-format=mkv",
+      "--record-orientation=90",
+      "--time-limit=120",
+      "--no-playback",
+      "--tcpip=192.168.1.20:5555",
+      "--force-adb-forward",
+      "--tunnel-host=10.0.0.2",
+      "--tunnel-port=27183",
+      "--port=27183:27199",
+      "--kill-adb-on-close",
+      "--verbosity=debug",
+      "--pause-on-exit=if-error",
+      "--v4l2-sink=/dev/video2",
+      "--v4l2-buffer=30"
+    ]
+  },
+  {
+    "name": "bare tcpip",
+    "config": { "connection": { "tcpip": true } },
+    "expected": ["--tcpip"]
+  },
+  {
+    "name": "extra args tokenized with quotes",
+    "config": {
+      "video": { "maxFps": 30 },
+      "extraArgs": "--video-codec-options=\"profile=1,level=2\" --foo 'a b'"
+    },
+    "expected": ["--max-fps=30", "--video-codec-options=profile=1,level=2", "--foo", "a b"]
+  },
+  {
+    "name": "scrcpy 5.0.1 hwdec and no-terminal-title",
+    "config": {
+      "video": { "codec": "h265", "hwdec": "d3d11va" },
+      "misc": { "noTerminalTitle": true }
+    },
+    "expected": ["--video-codec=h265", "--hwdec=d3d11va", "--no-terminal-title"]
+  }
+]

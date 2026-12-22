@@ -1,0 +1,118 @@
+//! DroiDiorD: mirror, control and manage Android devices (scrcpy + adb) from a
+//! native GPUI window. Successor of OMEGUI (Tauri + SolidJS).
+//!
+//! Before GPUI starts, the executable may run in a helper mode instead:
+//!   * `--apply-update …`: put a staged update in place (see `droidiord_update::apply`).
+//!   * `--install`: copy this build into the per-user install folder and start it there.
+//!   * `--uninstall`: remove the per-user install (Settings › Apps runs this).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod build_info;
+mod phone_window;
+mod theme;
+mod ui;
+mod updates;
+
+use droidiord_core::store::Store;
+use droidiord_core::{Core, paths, portable};
+use droidiord_update::{apply, install};
+use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if let Some(plan) = apply::ApplyPlan::from_args(&args) {
+        return match plan {
+            Ok(plan) => {
+                let outcome = apply::run(&plan);
+                if outcome.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().map(String::as_str) == Some("--uninstall") {
+        let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()));
+        return match dir.map(|d| install::uninstall(&d)) {
+            Some(Ok(())) => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
+        };
+    }
+    if args.first().map(String::as_str) == Some("--install") {
+        let facts = build_info::facts();
+        let result = std::env::current_exe()
+            .map_err(droidiord_update::Error::from)
+            .and_then(|exe| install::install_from(&exe, &install::default_install_dir(), &facts));
+        return match result {
+            Ok(installed) => {
+                let _ = droidiord_update::platform::spawn_detached(&installed, &[]);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("install failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    portable::init();
+    droidiord_core::panic_log::install();
+    let log_file = droidiord_core::init_logging();
+    tracing::info!(
+        build = %build_info::describe(&build_info::facts()),
+        data = %paths::data_dir().display(),
+        log = ?log_file,
+        "{} starts",
+        brand::NAME
+    );
+
+    let (core, events) = match Core::new() {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!("cannot start the backend: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    core.start_device_tracker();
+
+    let (store, store_error) = match Store::open_default() {
+        Ok(store) => (store, None),
+        Err(e) => {
+            tracing::error!(%e, "database unavailable; settings will not be saved this session");
+            (Store::open_in_memory().expect("an in-memory database always opens"), Some(e.to_string()))
+        }
+    };
+    let store = Arc::new(store);
+    let theme_id: String = store.setting_or("theme", "amoled".to_string());
+
+    let quit_core = core.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        theme::apply(&theme_id, cx);
+        app::bind_keys(cx);
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1380.0), px(880.0)), cx))),
+            titlebar: Some(TitlebarOptions { title: Some(brand::NAME.into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let open = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| app::DroidApp::new(core, events, store, store_error, window, cx))
+        });
+        cx.spawn(async move |_| {
+            if let Err(e) = open.await {
+                tracing::error!(%e, "the main window did not open");
+            }
+        })
+        .detach();
+    });
+
+    quit_core.shutdown();
+    tracing::info!("{} quits", brand::NAME);
+    ExitCode::SUCCESS
+}

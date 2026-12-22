@@ -1,0 +1,6 @@
+# DroiDiorD release public keys, one minisign Ed25519 public key (base64) per line.
+# Lines starting with # are ignored. Several keys allow rotation.
+#
+# Add the first key with:   cargo xtask release-keygen <folder outside the repo>
+# Until a key is listed here, the app checks for updates but refuses to install
+# them (set DROIDIORD_ALLOW_UNSIGNED=1 only for local testing).

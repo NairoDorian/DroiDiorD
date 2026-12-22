@@ -1,0 +1,326 @@
+# DroiDiorD: port of OMEGUI from Tauri + SolidJS to native Rust + GPUI
+
+Started 2026-12-11. No earlier GPUI port plan existed in the workspace, its git history or the
+session notes, so this file is the plan.
+
+## Decisions
+
+- **UI**: GPUI through `gpui-kit = "=0.13.0"` only (gpui-pre 0.3.16 + gpui-component). Pinned
+  exactly; GPUI moves only with gpui-kit (NodeVibeCode D-13).
+- **Layering**: `droidiord-core` (no UI) and `droidiord-update` (no UI) below `apps/droidiord` (GPUI).
+- **One root view** (`DroidApp`) whose render code is split across `ui/*` modules; child entities only
+  for kit text inputs. The backend owns a 2-thread tokio runtime (`Core::spawn`); the UI awaits its
+  `JoinHandle`s from GPUI tasks and drains one `CoreEvent` channel (replaces Tauri events).
+- **Storage**: SQLite (rusqlite). Migrations 0001-0003 are OMEGUI's, unchanged, so
+  `Store::import_omegui` copies an OMEGUI database table by table; backups use OMEGUI's JSON shape.
+- **Tools**: still the official `scrcpy` + `adb`, installed into the per-user data folder and
+  checked against the release's `SHA256SUMS`; scrcpy below 3.3.4 is flagged (CVE-2025-34449).
+- **Updates** (NodeVibeCode D-78/D-82): lanes `dev`, `nightly`, `weekly`, `stable` + `local-build`;
+  one `<lane>.json` per lane on GitHub Releases (tag `lane-<lane>`, Stable on "latest"); SHA-256 +
+  minisign Ed25519 signature whose trusted comment names file, lane, commit and time; staged unpack;
+  helper copy swaps files with `.previous/` rollback after a 15 s start watch; outcome shown next start.
+- **Install**: per-user, no admin: `%LOCALAPPDATA%\Programs\DroiDiorD`, Start menu shortcut,
+  Settings › Apps entry, `--uninstall`.
+- **Goal (2026-12-21)**: the best open-source Samsung DeX alternative. The closest product,
+  Android-Dex (Shrey113), is closed source; `docs/ANDROID-DEX-GAP.md` lists its 47 features and
+  where DroiDiorD stands. No root, and no companion APK unless a feature truly needs one.
+- **Built-in mirror engine (2026-12-21)**: `crates/droidiord-mirror` (no UI) speaks the scrcpy
+  protocol itself: pushes the installed `scrcpy-server`, `adb forward` tunnel, video + control
+  sockets, Media Foundation H.264 decode to BGRA (GPUI's `RenderImage` order on Windows), every
+  control message the desktop needs (tests ported from upstream's byte tests). The app draws
+  frames in its own windows (`apps/droidiord/src/phone_window.rs`); app windows run on a
+  `new_display` with `flex_display`, and resizing the window resizes the display
+  (`ResizeDisplay` then `ResetVideo`, 250 ms settle, sides capped at 4096). scrcpy.exe remains the
+  engine for the classic mirror, recording and audio.
+- **The name is temporary (2026-12-22)**: every name-derived identity comes from `crates/brand`;
+  see `docs/RENAME.md`.
+
+## Status (2026-12-22)
+
+| Part | State |
+|---|---|
+| `droidiord-mirror` | Protocol, decoder, session: 20 tests (byte layouts, NV12 conversion, opening the Media Foundation decoder, decoder feed). Phase A done: control socket gets TCP_NODELAY; one server jar per session (the server's cleanup deletes its own jar at start, so a shared path broke windows opened together); forward and jar removed on every failure path; stop waits 1 s off the UI thread before killing adb; decoder rebuilt on error (3 tries), frames dropped until a key frame or new config, `ResetVideo` sent to get one; config prepended to every stream start; `SCAN_FILE` (22). **Never run against a device yet.** |
+| Built-in windows | "Mirror in app window" (Mirror tab) and "In app" (Apps tab) open `PhoneWindow`s. Input: left drag = touch, right = Back, middle = Home, wheel, keys (text for printable keys, keycodes otherwise), clipboard from the device. **Untested on a device.** |
+| `brand` | Name, slug, env prefix, repo, previous names; data folder adopted after a rename. |
+| Gates | Green on 2026-12-22: 102 tests. |
+
+## Status (2026-12-11)
+
+| Part | State |
+|---|---|
+| `droidiord-core` | Done, 64 tests. |
+| `droidiord-update` | Done, 17 tests. |
+| `apps/droidiord` | Builds and runs; screenshots checked for Mirror and Settings. scrcpy + adb install from the app verified end to end (5.0.1). Device-dependent flows not yet exercised against a phone. |
+| `xtask` | setup, gate, release, release-keygen, release-sign, install-dev, repos, bump. |
+| Gates | `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace`: green. |
+| Release key | None yet: `crates/droidiord-update/release-keys.pub` is empty, so update installs are refused by design until `cargo xtask release-keygen` runs. |
+| CI lanes | `../.github/workflows/droidiord-*.yml`; publishing runs only when the repository variable `DROIDIORD_PUBLISH` is `true`. Releases must live in a public repository (default `NairoDorian/DroiDiorD`) for installed apps to download them. |
+
+### Parity with OMEGUI
+
+| OMEGUI area | DroiDiorD |
+|---|---|
+| Device list, wireless (connect, code, QR, scan, USB→Wi-Fi) | Ported. |
+| Device profile, overrides, telemetry, clipboard sync | Ported (overrides add a video encoder box). |
+| Preference panel (all flags, filter, advanced, detection) | Ported, generated from `core::schema`. |
+| Presets, history, command preview, .bat/.sh export | Ported, plus rename and set-default. |
+| Exit handling, AAC retry, reconnect, friendly errors | Ported. |
+| DeX desktop (grid, folders, taskbar, start menu, tiling, media keys, wallpapers) | Ported; wallpapers are two-stop gradients (GPUI has no radial gradients). |
+| App drawer | Ported. |
+| Device wall | Ported, except the master→follower synchronised tap. |
+| Keymap Studio | **Not ported yet.** |
+| Setup wizard | Replaced by the header install button and `cargo xtask setup`. |
+| Global (system-wide) hotkeys | **Not ported**: GPUI binds keys only while the window is focused. |
+| Updater, lanes, per-user install | New. |
+
+OMEGUI bugs fixed in the port: DeX launch stats wrote a missing column; per-device shell fallback;
+`hwdec=no` normalised to `disabled`; presets saved without the device serial; launch paths that
+skipped history and reconnect now go through one `start_mirror_with`.
+
+## Roadmap (2026-12-22)
+
+Device testing is deferred by the owner: a real phone (and later an emulator) will be connected
+later, so new device code is written against upstream sources and the research notes, with unit
+tests for every parser and message. Each phase ends with `cargo xtask gate` green.
+
+**A. Built-in engine hardening** (no device needed) — done 2026-12-22, gate green (105 tests)
+1. Review `droidiord-mirror/src/session.rs` against `docs/research/MIRROR-ENGINE-NOTES.md`
+   (dummy byte only on the first socket, 64-byte name, codec id, socket order video then control).
+2. Decoder recovery: on a decode error rebuild the decoder, replay the last config packet, drop
+   frames until a key frame. Prepend config to key frames as scrcpy 5.1 does.
+3. Add `SCAN_FILE` (22) to `proto` (used after pushing media files).
+
+**B. DeX desktop on the built-in engine**
+1. Registry of open built-in windows in `DroidApp` (serial, package, label, window handle): the
+   Desktop taskbar lists them, clicking focuses, closing stops the session.
+2. Setting "App window engine: built-in / scrcpy.exe" (default built-in); the Desktop, Apps and
+   start menu launch paths honour it.
+3. Remember each app window's size per package; reopen windows after a reconnect.
+4. "Running on this display": parse `dumpsys activity activities` (`Display #N` blocks).
+
+**C. Phone integration without an APK** (new core module per feature, polled over adb)
+1. Notification center: `dumpsys notification --noredact` parser (see `another`), new-item toasts,
+   "Open" launches the app in a built-in window.
+2. Media island: `dumpsys media_session` parser (package, state, title, artist); controls by media
+   keycodes; volume by `cmd media_session volume --stream 3 --set N`.
+3. Quick settings: Wi-Fi, mobile data, Bluetooth, airplane, rotation, location, DND, brightness,
+   volume, each read with `settings get` / `dumpsys` and set with `svc` / `cmd` / `settings put`.
+4. File manager: `ls -la` parser, browse, pull, push queue with progress, delete, rename (all but the push
+   queue done 2026-12-22).
+
+**D. Desktop polish**
+1. Global hotkeys (`RegisterHotKey` on a backend thread with its own message loop; AGENTS.md rule 6) — done
+   2026-12-22.
+2. Fast / Balanced / Quality profiles for app windows (bit rate, fps) — done 2026-12-22.
+3. Per-app audio mute (`cmd appops set <pkg> PLAY_AUDIO ignore`) — done 2026-12-22 (entry below).
+4. scrcpy launch fallback ladder remembered per device (SCRCPY-Studio's idea) — done 2026-12-22 for
+   the scrcpy mirror (entry below).
+
+**E. Later**
+- Audio in the built-in engine (raw or Opus stream to WASAPI).
+- Keymap Studio (QtScrcpy JSON) and the wall's synchronised tap; logcat tab; MCP server.
+- adb host protocol instead of process spawns.
+
+**Needs the owner**
+- Real-device pass over every flow (classic mirror, built-in windows, DeX, wall, pairing).
+- Release key (`cargo xtask release-keygen <folder outside the repo>`), public releases repository,
+  `DROIDIORD_PUBLISH=true` and the `DROIDIORD_RELEASE_KEY` secret.
+
+## Progress 2026-12-22 (after the Noodle study; plan phases 1 and 3)
+- Safety: `--uninstall` only deletes a folder holding a valid install record (it deleted whatever folder
+  the exe ran from); the scrcpy installer fails closed without SHA256SUMS; a database with a newer schema is
+  refused unchanged and an older one is copied (`*.schemaN.bak`) before migrating; backups with a newer
+  format are refused; scrcpy and mirror-server children join a kill-on-close Job Object (the adb server
+  does not); session log files in `<data>/logs` (10 kept); crash.log gets a backtrace; release builds
+  unwind and keep line tables.
+- Gate: rules step (no GPUI in UI-free crates, no product-name literals outside `brand`; each check has a
+  planted-violation test), `--locked`, `--no-fail-fast`, test floor (`MIN_TESTS` in xtask).
+- Phone windows: window-level move/up listeners end every touch (also on window deactivation); no kit Root,
+  so Tab reaches the phone; mirror events batched with one repaint; replaced wall previews released.
+- Engine verified on an Android 15 emulator; see `docs/TESTING.md` (three fixes came from it).
+- Gate green, 112 tests.
+
+## Progress 2026-12-22 (plan phase 4: desktop on the built-in engine)
+- Desktop setting "Built-in windows" (`DesktopShell::builtin_windows`, default on): Desktop grid, folders,
+  taskbar and Apps "Window" open `PhoneWindow`s instead of scrcpy.exe windows. Off keeps the scrcpy path.
+- Window registry: `DroidApp::app_windows` lists open built-in windows (filled through `phone_window::open`'s
+  `on_open`, removed when the window's view is released). The side panel lists them with Show (activates the
+  window) and close; "Close all" closes both kinds.
+- Window size per app: a resize of an app's virtual display is stored in `dex_app_profiles`
+  (`Store::set_app_size` / `app_size`), and the next launch with the same form factor reuses it.
+- Reconnect: when a device comes back online, its ended built-in windows start a new session
+  (`PhoneWindow::reconnect`). Seen on the emulator after `adb reconnect`: a new virtual display was created
+  and the window kept showing frames.
+- `droidiord_core::tasks`: tasks per display from `dumpsys activity activities` (fixture from the emulator).
+- Found by running the real GUI against the emulator:
+  - gpui-pre resolves the window of `WeakEntity::update_in` from the window that last rendered the entity.
+    The taskbar read `PhoneWindow` state while rendering the main window, so the phone window's resize ran
+    against the main window's size (the display became 2560x1464) and every phone frame repainted the main
+    window. The taskbar now keeps its own `live` flag from `PhoneEvent::Live`; never read a phone window's
+    entity from another window's render.
+  - Without kit Root, `img().size_full()` drew the frame at its natural size (cropped). The screen and the
+    picture now get explicit sizes from the viewport (the same geometry as `device_position`), and the window
+    has a black background so the nav bar labels show.
+- Gate green, 114 tests.
+
+## Progress 2026-12-22 (plan phase 5, part 1: adb-only readers in core)
+- `droidiord_core::files`: `list_dir` (`ls -la`, names with spaces, links, dirs first) and `sh_quote`.
+- `droidiord_core::notifications`: current notifications from `dumpsys notification --noredact` (title, text,
+  package, post time, ongoing, group headers left out). Read-only: adb cannot dismiss or act on them.
+- `droidiord_core::media`: now playing from `dumpsys media_session` (package, state, title, artist).
+- `cargo run -p droidiord-core --example probe -- <serial> [dir]` runs all of them; checked on the emulator.
+- Not done yet: UI for these (notification panel, now playing, file browser with push + `ScanFile`), quick
+  settings.
+- Gate green, 119 tests.
+
+## Progress 2026-12-22 (plan phase 5, part 2: UI for the readers)
+- Desktop side panel: a Notifications card (newest 8, app label from the device's app list, post time,
+  Refresh) and a "now playing" line in the Media & keys card (shown only when a session has a title).
+  Both are read while the Desktop tab shows an online device, at most every 30 s (checked on the 10 s clock
+  tick, device select and tab switch), and right after a play / next / previous key.
+- Files tab: breadcrumbs, Up, Refresh, folders open on click, "Save to PC" per file, "Save folder to PC",
+  "Copy files here…" (file picker) and files dropped on the window while the tab shows go into the folder
+  shown (APKs are copied, not installed). Copies to the PC land in `Downloads/<app name>` and never
+  overwrite (`name (1).ext`). Rows stop at 1000 (no virtual list yet).
+- Core: `files::pull`, `join`, `parent`, `crumbs`, `human_size`, `free_path`; `paths::downloads_dir`.
+- Checked on the emulator in the real GUI: two notifications listed; `/sdcard` listed; a folder opened; a file
+  named with a space saved twice (second copy got ` (1)`). Not checked: drop and picker push (no way to post
+  an OLE drop), now playing (the emulator plays nothing).
+- No media scan after a push: on the Android 15 emulator a PNG pushed to `/sdcard/Pictures` was in
+  MediaStore two seconds later without one. Older Android versions (before 11) may need a scan; not checked.
+- Gate green, 121 tests.
+
+## Progress 2026-12-22 (plan phase 5, part 3: quick settings without an APK)
+- `droidiord_core::quick`: Wi-Fi, Bluetooth, mobile data (`svc`), airplane mode (`cmd connectivity`),
+  location (`cmd location`), do not disturb (`cmd notification set_dnd`), auto-rotate and auto brightness
+  (`settings put`), brightness, media volume. One adb call reads them all (`settings get` per key plus
+  `cmd media_session volume --get`). Airplane and location need Android 11+.
+- Every setter was run on the Android 15 emulator and changed the value the reader shows, and back.
+- Desktop side panel: a Quick settings card (on = filled button, brightness −/+ in steps of 25 of 255),
+  read with the notifications feed. A click shows the new state at once and re-reads after 2 s because
+  `svc` / `cmd` return before the radio settles.
+- Checked in the real GUI: the card shows the emulator's state; Auto-rotate on and off; brightness + set
+  102 → 127. With the emulator busy (load 9) the first feed read took about 15 s.
+- Gate green, 123 tests.
+- Later the same day: the feed is polled on every tab (not only Desktop). Notifications that are new since
+  the last read and not ongoing become PC toasts (at most 3 per read) and log-dock lines (source "phone").
+  Not checked in the GUI: the emulator was stopped by the low-memory reaper before a toast was seen.
+  Gate green, 124 tests.
+
+## Progress 2026-12-22 (phone helper jar: tier 1 of the companion plan)
+- Survey of what the reference projects run on the phone: `docs/research/COMPANION-NOTES.md`.
+- Tiers, from that survey:
+  0. Plain adb (done: files, notifications by polling, now playing, quick settings).
+  1. A helper jar run with `app_process` as the shell user, nothing installed. Can do clipboard, input,
+     audio capture, app list with labels and sizes, accessibility-tree dumps, app icons.
+  2. An optional companion APK, installed from the app, for what needs Android services: live
+     notifications with reply / dismiss (`NotificationListenerService`), media artwork, "Share to PC",
+     a quick settings tile, camera / mic. Its PC-only entry points get `android:permission="DUMP"`;
+     `WRITE_SECURE_SETTINGS` by `pm grant` after a signature check. Started 2026-12-22 (entry below).
+- Tier 1 started: `android/helper/src/deskhelper/Icons.java` draws every launcher app's icon to PNG.
+  `cargo xtask helper` builds it with the Android SDK (javac `--release 11`, d8 `--min-api 21`) into
+  `crates/droidiord-core/assets/helper.jar` (3 KB, embedded with `include_bytes!`, so building the app
+  needs no SDK). `droidiord_core::helper::fetch_icons` pushes it to `/data/local/tmp`, runs it, pulls the
+  PNGs into `<data>/icons/<serial>` and removes its files from the phone.
+- The app shows the real icons (desktop grid, folders, taskbar, Apps tab, notifications) and keeps the
+  colour badge when there is none. Cached icons show at once; fresh ones are drawn once per run per device.
+- Checked on the Android 15 emulator: 18 of 18 launcher apps drawn, the desktop shows them. First try drew
+  2 of 18: `AdaptiveIconDrawable` needs `ActivityThread.mInitialApplication`, now filled.
+- Gate green, 125 tests.
+- Real app names: the same helper run writes `labels.tsv` (`package<TAB>launcher label`) next to the
+  icons. `helper::label_apps` swaps the guessed names (`humanize_package_label`) for these in
+  `apps::list_installed` and again when a fresh helper run lands. Apps the phone names (the ones with a
+  launcher entry) sort first: on the emulator, 18 real apps ahead of 223 overlay and service packages.
+- Checked on the emulator: Apps tab shows "YouTube", "YT Music", "Voice Search" with their icons, first.
+  Notification feed checked live: two `cmd notification post` messages each gave a `[phone]` log line on
+  the next poll. The toast itself was not caught on a screenshot (it closes after a few seconds).
+- Gate green, 126 tests.
+
+## Progress 2026-12-22 (companion app: tier 2 started)
+- `android/companion`: a 13 KB APK with no activity and no launcher icon. It holds a
+  `NotificationListenerService` (`Listener`) and a receiver (`Commands`) guarded by
+  `android.permission.DUMP`, which the adb shell holds and apps cannot get. The PC calls it with
+  `am broadcast -f 32 -n deskhelper.companion/.Commands -a list|dismiss|action|reply` and reads the answer from
+  the broadcast result (code 1 + JSON, or 0 + an error). No socket, no port, nothing other apps can reach.
+- The package id `deskhelper.companion` is neutral (survives the rename); the label comes from `brand::NAME`.
+- `cargo xtask companion` builds it without Gradle: aapt2 link (manifest only), javac + d8, the dex appended with
+  the `zip` crate, zipalign, apksigner. Signed with a per-machine dev key made by keytool in
+  `<data>/companion-dev.jks` (outside the repository; needs `JAVA_HOME`). The APK is committed in
+  `crates/droidiord-core/assets/` and embedded like the helper jar. zipalign prints "header mismatch"
+  warnings for the appended entry; apksigner verifies (v2 + v3) and Android installs it.
+- `droidiord_core::companion`: `install` (`adb install -r`; on a signature or version clash it uninstalls and
+  installs again, the app keeps no data), then `cmd notification allow_listener` turns notification access on
+  with no tap on the phone. `read_notifications`, `dismiss`, `press`, `reply`, `uninstall`, `VERSION`.
+- Android 15 hides "sensitive" notification text and button titles from listeners ("Sensitive notification
+  content hidden"; an SMS counted). `dumpsys notification --noredact` still shows them, so the companion's list
+  is merged with dumpsys by key: text and titles from dumpsys, keys and reply fields from the companion. The
+  dumpsys parser now also reads the `actions={` block.
+- UI: the Notifications card offers "Install companion"; once active, each notification shows its buttons
+  ("Reply…" opens a text box), and Dismiss for the ones that can be swiped away; "Remove companion" uninstalls.
+  When the companion fails (access turned off), it says so with a Repair button and dumpsys stands in.
+- Checked on the Android 15 emulator through the GUI: install, reply to an SMS, Mark as read, Dismiss.
+- Gate green, 131 tests.
+- Next for the companion: live push instead of the 30 s poll (`adb forward` to a local socket with a uid check),
+  media artwork, "Share to PC", clipboard without focus tricks. A release key for the companion once releases
+  ship it.
+
+## Progress 2026-12-22 (roadmap C4: delete, rename, new folder in the Files tab)
+- `droidiord_core::files`: `delete` (`rm -rf`; refuses `/`, top-level folders such as `/sdcard`, and paths with
+  `.` or `..`), `rename` (same folder, never replaces an entry), `make_dir`. Names are trimmed and may not be
+  empty, `.`, `..` or contain `/`. A taken name gives "<name> already exists in this folder".
+- Files tab: "New folder" in the toolbar; Rename and Delete on every row. Delete asks first with a native dialog
+  ("… and everything in it will be gone" for folders). Folder rows open on click, so the row buttons stop it.
+- Checked on the Android 15 emulator through the GUI: rename a folder, the name-clash error, delete a folder with
+  files in it, create a folder with a space in its name.
+- Gate green, 132 tests.
+- Still open in C4: a push queue with progress.
+
+## Progress 2026-12-22 (roadmap D3: per-app mute)
+- `droidiord_core::apps::set_muted` sets the PLAY_AUDIO app op: `ignore` to mute, `allow` to unmute.
+  `list_installed` fills `InstalledApp::muted` from `cmd appops query-op PLAY_AUDIO ignore`.
+- Checked on the Android 15 emulator with Chrome playing a ringtone: `dumpsys audio` shows the playing player go
+  from `mutedState:none` to `mutedState:appOps` at once, and back with `allow`. Setting `default` instead of
+  `allow` left the player muted, so unmuting always writes `allow`.
+- Apps tab: a Mute / Unmute button on each app card; the state survives Refresh (read back from the phone).
+- Gate green, 132 tests.
+
+## Progress 2026-12-22 (roadmap D2: app window quality)
+- `DesktopShell::quality` (`fast` | `balanced` | `quality`, default `balanced`) and `DesktopShell::stream()`:
+  fast = 3 Mbps at 30 fps, balanced = 8 Mbps at the shell's fps (60), quality = 20 Mbps with no frame cap.
+- Used by every app window: built-in windows (`MirrorOptions`), scrcpy.exe windows and the phone desktop
+  (`DexLaunch::video_bit_rate`, new, emitted as `--video-bit-rate`). Before this, built-in windows ignored the
+  shell's fps.
+- Desktop toolbar: a select next to the codec.
+- Checked on the emulator: with Fast picked, the server on the phone ran with `video_bit_rate=3000000 max_fps=30`.
+- Gate green, 132 tests.
+
+## Progress 2026-12-22 (roadmap D1: system-wide shortcuts)
+- `droidiord_core::hotkeys`: Ctrl+Alt+Shift+D shows the main window, +M starts or stops mirroring the selected
+  phone, +S saves a screenshot of it. `RegisterHotKey` with no window on a `hotkeys` thread that runs its own
+  `GetMessageW` loop; presses arrive as `CoreEvent::Hotkey` (no Win32 call on the UI thread). Ctrl+Alt alone
+  was avoided: it is AltGr on many keyboard layouts. A combination another program holds is skipped with a
+  log line. Nothing happens off Windows.
+- "Show" uses GPUI's `Window::activate_window`, which restores a minimized window.
+- Settings › Keyboard shortcuts lists them.
+- Checked with injected key presses: the minimized window came back to the front, a screenshot was saved,
+  mirroring started and then stopped.
+- Gate green, 133 tests.
+
+## Progress 2026-12-22 (roadmap D4: start-failure fallback, remembered per device)
+- `droidiord_core::fallback`: after a failed start the app relaunches one step safer. Audio encoder errors:
+  AAC, then no audio. Video errors and unknown errors: the default encoder, H.264, 1280 px, 30 fps. An unknown
+  error is first retried once unchanged. An unauthorized phone, a busy port and similar errors are not retried.
+- A failed start is exit code 1, or exit code 2 within 10 s of the launch with a `[server] ERROR` line.
+  scrcpy 5.0.1 reported an unknown video encoder once with code 2 and once with code 1. Before this change,
+  code 2 started the 60 s reconnect.
+- Only the current attempt's log lines are classified (lines after the previous exit line).
+- The steps are saved into the device profile's overrides only after a session on them ran: it was stopped,
+  ended normally or disconnected. New override fields: `maxSize`, `audioEnabled`. The Device profile card
+  lists overrides that have no control there ("Also locked: …").
+- New diagnosis: "Video encoder not found".
+- Checked on the emulator: profile encoder `OMX.bogus.encoder` failed, the retry with the default encoder
+  mirrored, and Stop saved it. A toast confirmed it, the override was cleared and the CLI no longer had
+  the encoder.
+- Not covered: desktop-mode app windows and the built-in engine.
+- Gate green, 138 tests.
+
