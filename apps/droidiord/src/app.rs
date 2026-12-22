@@ -38,7 +38,10 @@ pub const KEY_CONTEXT: &str = "DroidApp";
 /// Start of the log line written when a mirror session exits.
 const EXIT_LINE: &str = "scrcpy exited with code";
 
-gpui_kit::actions!(droidiord, [StartMirror, StopMirror, TakeScreenshot, ToggleLogs, OpenSettings, TogglePalette]);
+gpui_kit::actions!(
+    droidiord,
+    [StartMirror, StopMirror, TakeScreenshot, ToggleLogs, OpenSettings, TogglePalette, ToggleDesktopMode]
+);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -49,6 +52,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-,", OpenSettings, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-k", TogglePalette, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-p", TogglePalette, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-d", ToggleDesktopMode, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -217,6 +221,8 @@ pub struct DroidApp {
     pub transfers: crate::ui::files::Transfers,
     pub start_menu_open: bool,
     pub open_folder: Option<String>,
+    /// Desktop mode: the window is a full-screen desktop and apps open as panes inside it.
+    pub desk: crate::ui::deskmode::Desk,
 
     // Apps tab.
     pub apps_include_system: bool,
@@ -414,6 +420,7 @@ impl DroidApp {
             transfers: Default::default(),
             start_menu_open: false,
             open_folder: None,
+            desk: Default::default(),
             apps_include_system: false,
             wall_selection: HashSet::new(),
             previews: HashMap::new(),
@@ -631,7 +638,7 @@ impl DroidApp {
             online.iter().filter(|s| !self.devices.iter().any(|d| &d.serial == *s && d.is_online())).cloned().collect();
         self.devices = devices;
         for serial in came_back {
-            self.reconnect_app_windows(&serial, cx);
+            self.reconnect_app_windows(&serial, window, cx);
         }
 
         // Keep a selection: the previous one if still there, else the first device.

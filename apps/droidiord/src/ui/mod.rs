@@ -1,6 +1,7 @@
 //! The window layout: header, sidebar, tabs, log dock, modal.
 
 mod apps;
+pub mod deskmode;
 mod desktop;
 pub mod feed;
 pub mod files;
@@ -30,20 +31,14 @@ impl Render for DroidApp {
         let p = theme::palette(cx);
         // Every state change ends in a render, so the tray follows devices and mirrors from here.
         self.sync_tray();
-        let header = self.render_header(window, cx);
-        let sidebar = self.render_sidebar(window, cx);
-        let tabs = self.render_tab_bar(cx);
-        let content: AnyElement = match self.tab {
-            Tab::Mirror => self.render_mirror(window, cx).into_any_element(),
-            Tab::Desktop => self.render_desktop(window, cx).into_any_element(),
-            Tab::Apps => self.render_apps(window, cx).into_any_element(),
-            Tab::Files => self.render_files(cx).into_any_element(),
-            Tab::Wall => self.render_wall(window, cx).into_any_element(),
-            Tab::Settings => self.render_settings(window, cx).into_any_element(),
-        };
-        let dock = self.render_log_dock(window, cx);
         let modal = self.modal.clone().map(|m| self.render_modal(m, cx));
         let palette = self.palette_open.then(|| self.render_palette(cx));
+        let body: AnyElement = if self.desk.on {
+            self.fit_panes(window, cx);
+            self.render_desktop_surface(window, cx).into_any_element()
+        } else {
+            self.render_main(window, cx).into_any_element()
+        };
 
         div()
             .id("droidiord-root")
@@ -64,9 +59,36 @@ impl Render for DroidApp {
             .on_action(cx.listener(Self::on_toggle_logs))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_palette))
+            .on_action(cx.listener(Self::on_toggle_desktop_mode))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.on_files_dropped(paths.paths().to_vec(), window, cx);
             }))
+            .child(body)
+            .children(modal)
+            .children(palette)
+    }
+}
+
+impl DroidApp {
+    /// The normal layout: header, sidebar, tabs and the log dock.
+    fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let header = self.render_header(window, cx);
+        let sidebar = self.render_sidebar(window, cx);
+        let tabs = self.render_tab_bar(cx);
+        let content: AnyElement = match self.tab {
+            Tab::Mirror => self.render_mirror(window, cx).into_any_element(),
+            Tab::Desktop => self.render_desktop(window, cx).into_any_element(),
+            Tab::Apps => self.render_apps(window, cx).into_any_element(),
+            Tab::Files => self.render_files(cx).into_any_element(),
+            Tab::Wall => self.render_wall(window, cx).into_any_element(),
+            Tab::Settings => self.render_settings(window, cx).into_any_element(),
+        };
+        let dock = self.render_log_dock(window, cx);
+
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
             .child(header)
             .child(
                 h_flex().flex_1().w_full().min_w_0().min_h_0().overflow_hidden().items_start().child(sidebar).child(
@@ -80,12 +102,8 @@ impl Render for DroidApp {
                 ),
             )
             .child(dock)
-            .children(modal)
-            .children(palette)
     }
-}
 
-impl DroidApp {
     fn render_header(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = theme::palette(cx);
         let online = self.devices.iter().filter(|d| d.is_online()).count();

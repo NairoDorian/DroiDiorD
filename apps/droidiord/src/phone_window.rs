@@ -10,12 +10,15 @@ use droidiord_mirror::proto::{Position, action, button};
 use droidiord_mirror::{ControlMsg, MirrorEvent, MirrorHandle, MirrorOptions};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Point, Render,
     RenderImage, ScrollEvent, Styled as _, StyledImage as _, Subscription, Task, TitlebarOptions, Window, WindowBounds,
     WindowHandle, WindowOptions, canvas, div, img, px, size,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,8 +49,9 @@ pub fn open(
         titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
         ..Default::default()
     };
-    let open = cx
-        .open_window(window_options, move |window, cx| cx.new(|cx| PhoneWindow::new(core, options, title, window, cx)));
+    let open = cx.open_window(window_options, move |window, cx| {
+        cx.new(|cx| PhoneWindow::new(core, options, title, None, window, cx))
+    });
     cx.spawn(async move |cx| match open.await {
         Ok(handle) => on_open(handle, cx),
         Err(e) => tracing::error!(%e, "a phone window did not open"),
@@ -95,6 +99,10 @@ pub struct PhoneWindow {
     status: String,
     /// The last position sent while the left button is held (a touch in progress).
     pressed: Option<Position>,
+    /// `Some(screen size)` inside a desktop-mode pane, which sets it; `None` owns a whole window.
+    embedded: Option<(f32, f32)>,
+    /// Where the screen was painted last, in window coordinates: input is relative to it.
+    origin: Rc<Cell<Point<Pixels>>>,
     focus: FocusHandle,
     resize_task: Option<Task<()>>,
     session_task: Option<Task<()>>,
@@ -107,7 +115,16 @@ struct VirtualDisplay {
 }
 
 impl PhoneWindow {
-    fn new(core: Core, options: MirrorOptions, title: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// A phone view: of a whole window (`embedded` is `None`), or of a desktop-mode pane whose
+    /// screen area is `embedded` in logical pixels ([`PhoneWindow::set_area`] follows the pane).
+    pub fn new(
+        core: Core,
+        options: MirrorOptions,
+        title: String,
+        embedded: Option<(f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let virtual_display = options
@@ -116,7 +133,11 @@ impl PhoneWindow {
             .and_then(parse_new_display)
             .map(|(w, h, dpi)| VirtualDisplay { last_requested: (w, h), dpi });
 
-        let resized = cx.observe_window_bounds(window, |view, window, cx| view.on_window_resized(window, cx));
+        let resized = cx.observe_window_bounds(window, |view, window, cx| {
+            if view.embedded.is_none() {
+                view.on_area_changed(window, cx);
+            }
+        });
         // Alt+Tab with the button held: end the touch so the phone does not see a stuck finger.
         let activation = cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
@@ -135,6 +156,8 @@ impl PhoneWindow {
             frame_size: (0, 0),
             status: "Connecting…".into(),
             pressed: None,
+            embedded,
+            origin: Rc::new(Cell::new(Point::default())),
             focus,
             resize_task: None,
             session_task: None,
@@ -160,7 +183,7 @@ impl PhoneWindow {
         self.handle = None;
         self.frame_size = (0, 0);
         self.status = "Reconnecting…".into();
-        window.set_window_title(&self.title);
+        self.set_title(window, None);
         self.connect(window, cx);
         cx.emit(PhoneEvent::Live(true));
         cx.notify();
@@ -184,7 +207,7 @@ impl PhoneWindow {
                         Err(e) => {
                             view.status = format!("Could not connect: {e}");
                             view.ended = true;
-                            window.set_window_title(&format!("{} (disconnected)", view.title));
+                            view.set_title(window, Some("disconnected"));
                             cx.emit(PhoneEvent::Live(false));
                         }
                     }
@@ -237,7 +260,7 @@ impl PhoneWindow {
                 self.status.clear();
                 if first {
                     // A resize made while connecting was held back until now.
-                    self.on_window_resized(window, cx);
+                    self.on_area_changed(window, cx);
                 }
             }
             MirrorEvent::Clipboard(text) => cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text)),
@@ -249,30 +272,59 @@ impl PhoneWindow {
                 self.status = reason.unwrap_or_else(|| "Stopped".into());
                 self.pressed = None;
                 self.ended = true;
-                window.set_window_title(&format!("{} (disconnected)", self.title));
+                self.set_title(window, Some("disconnected"));
                 cx.emit(PhoneEvent::Live(false));
             }
         }
         true
     }
 
-    /// The screen area: the window content minus the navigation bar.
-    fn screen_size(window: &Window) -> (f32, f32) {
+    /// The window's title, with `note` in brackets; a pane's title bar is the desktop's to draw.
+    fn set_title(&self, window: &mut Window, note: Option<&str>) {
+        if self.embedded.is_none() {
+            match note {
+                Some(note) => window.set_window_title(&format!("{} ({note})", self.title)),
+                None => window.set_window_title(&self.title),
+            }
+        }
+    }
+
+    /// Gives this view the keyboard.
+    pub fn take_focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
+    }
+
+    /// The screen area: the pane's, or the window content minus the navigation bar.
+    fn screen_size(&self, window: &Window) -> (f32, f32) {
+        if let Some(area) = self.embedded {
+            return area;
+        }
         let viewport = window.viewport_size();
         (f32::from(viewport.width), (f32::from(viewport.height) - BAR_HEIGHT).max(1.0))
     }
 
+    /// A desktop-mode pane changed size: the screen follows it (the display after a pause).
+    pub fn set_area(&mut self, w: f32, h: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let area = (w.max(1.0), h.max(1.0));
+        if self.embedded == Some(area) {
+            return;
+        }
+        self.embedded = Some(area);
+        self.on_area_changed(window, cx);
+        cx.notify();
+    }
+
     /// Debounced: after the user stops resizing, resize the virtual display to
-    /// the window (in device pixels), then reset the video (Qualcomm encoders
+    /// the screen area (in device pixels), then reset the video (Qualcomm encoders
     /// stall after a resize otherwise; Android-Dex #103).
-    fn on_window_resized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_area_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(display) = &self.virtual_display else { return };
         // Before the first frame the server has no capture to resize (scrcpy-server
         // 5.0.1 throws and ends the session); the first frame calls this again.
         if self.frame_size == (0, 0) {
             return;
         }
-        let (w, h) = Self::screen_size(window);
+        let (w, h) = self.screen_size(window);
         let scale = window.scale_factor();
         let target = display_size(w * scale, h * scale);
         let from = display.last_requested;
@@ -301,9 +353,11 @@ impl PhoneWindow {
         if fw == 0 || fh == 0 {
             return None;
         }
-        let (sw, sh) = Self::screen_size(window);
+        let (sw, sh) = self.screen_size(window);
         let scale = (sw / fw as f32).min(sh / fh as f32);
-        let (ox, oy) = ((sw - fw as f32 * scale) / 2.0, (sh - fh as f32 * scale) / 2.0);
+        let origin = self.origin.get();
+        let ox = f32::from(origin.x) + (sw - fw as f32 * scale) / 2.0;
+        let oy = f32::from(origin.y) + (sh - fh as f32 * scale) / 2.0;
         let x = (f32::from(point.x) - ox) / scale;
         let y = (f32::from(point.y) - oy) / scale;
         let inside = (0.0..fw as f32).contains(&x) && (0.0..fh as f32).contains(&y);
@@ -449,7 +503,7 @@ impl PhoneWindow {
         }
     }
 
-    fn key_tap(&self, code: u32) {
+    pub fn key_tap(&self, code: u32) {
         for action in [action::DOWN, action::UP] {
             self.send(ControlMsg::InjectKeycode { action, keycode: code, repeat: 0, metastate: 0 });
         }
@@ -474,12 +528,21 @@ impl Render for PhoneWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Explicit sizes: this window has no kit Root, and relative sizes let the
         // picture grow to its natural size. `device_position` uses the same geometry.
-        let (sw, sh) = Self::screen_size(window);
+        let (sw, sh) = self.screen_size(window);
+        let origin = self.origin.clone();
         let screen = div()
             .id("screen")
+            .relative()
             .w(px(sw))
             .h(px(sh))
             .overflow_hidden()
+            .child(
+                canvas(move |bounds, _, _| origin.set(bounds.origin), |_, (), _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
             .bg(gpui_kit::black())
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
@@ -500,11 +563,14 @@ impl Render for PhoneWindow {
                 screen.flex().items_center().justify_center().text_color(gpui_kit::white()).child(self.status.clone())
             }
         };
-        let viewport = window.viewport_size();
+        let (width, height) = match self.embedded {
+            Some((w, h)) => (px(w), px(h)),
+            None => (window.viewport_size().width, window.viewport_size().height),
+        };
         v_flex()
             .id("phone-window")
-            .w(viewport.width)
-            .h(viewport.height)
+            .w(width)
+            .h(height)
             // No kit Root, so no themed background: the bar's light labels need a dark one.
             .bg(gpui_kit::black())
             .track_focus(&self.focus)
@@ -512,7 +578,7 @@ impl Render for PhoneWindow {
             .on_key_up(cx.listener(Self::on_key_up))
             .child(Self::drag_listeners(cx))
             .child(screen)
-            .child(self.render_bar(cx))
+            .when(self.embedded.is_none(), |el| el.child(self.render_bar(cx)))
     }
 }
 
@@ -555,9 +621,24 @@ impl crate::app::DroidApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some((options, client)) = self.app_session(package, form_factor, force_stop, window, cx) else { return };
+        self.open_registered(options, label.clone(), client, label, cx);
+    }
+
+    /// The session for `package` on its own virtual display of the selected device, and the
+    /// screen size in logical pixels that shows it 1:1. The display gets the size the app had
+    /// last time with this form factor. `None` (and a warning) without a device.
+    pub(crate) fn app_session(
+        &mut self,
+        package: String,
+        form_factor: &str,
+        force_stop: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(MirrorOptions, (f32, f32))> {
         let Some(serial) = self.selected.clone() else {
             self.warn(window, cx, "Connect and select a device first.");
-            return;
+            return None;
         };
         let ff = droidiord_core::dex::form_factor(form_factor);
         let (w, h, dpi) =
@@ -575,7 +656,7 @@ impl crate::app::DroidApp {
             start_app: Some(if force_stop { format!("+{package}") } else { package }),
             ..Default::default()
         };
-        self.open_registered(options, label.clone(), client, label, cx);
+        Some((options, client))
     }
 
     /// Opens a phone window and lists it in [`DroidApp::app_windows`] until it closes.
@@ -634,9 +715,14 @@ impl crate::app::DroidApp {
     }
 
     /// Restarts the ended built-in windows of a device that came back.
-    pub fn reconnect_app_windows(&mut self, serial: &str, cx: &mut Context<Self>) {
+    pub fn reconnect_app_windows(&mut self, serial: &str, window: &mut Window, cx: &mut Context<Self>) {
         for w in self.app_windows.iter().filter(|w| w.serial == serial) {
             let _ = w.handle.update(cx, |view, window, cx| view.reconnect(window, cx));
+        }
+        // Desktop-mode panes live in this (the main) window.
+        let panes: Vec<_> = self.desk.panes.iter().filter(|p| p.serial == serial).map(|p| p.view.clone()).collect();
+        for view in panes {
+            view.update(cx, |view, cx| view.reconnect(window, cx));
         }
     }
 }

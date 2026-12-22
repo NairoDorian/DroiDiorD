@@ -1,6 +1,8 @@
 //! The command palette (Ctrl+K): jump to a tab, pick or mirror a device, run a quick action.
 
-use crate::app::{DroidApp, StartMirror, StopMirror, Tab, TakeScreenshot, ToggleLogs, TogglePalette};
+use crate::app::{
+    DroidApp, StartMirror, StopMirror, Tab, TakeScreenshot, ToggleDesktopMode, ToggleLogs, TogglePalette,
+};
 use crate::theme::{self, alpha};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem};
 use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, v_flex};
@@ -90,6 +92,12 @@ impl DroidApp {
             (row("Refresh devices").keywords(["reload", "adb"]), Pick::Refresh),
             (row("Connect over Wi-Fi…").keywords(["wireless", "pair", "qr"]), Pick::Wireless),
             (row(if self.log_open { "Hide logs" } else { "Show logs" }).action(Box::new(ToggleLogs)), Pick::Done),
+            (
+                row(if self.desk.on { "Leave desktop mode" } else { "Enter desktop mode" })
+                    .keywords(["dex", "full screen", "windows"])
+                    .action(Box::new(ToggleDesktopMode)),
+                Pick::Done,
+            ),
         ];
 
         let mut devices = Vec::new();

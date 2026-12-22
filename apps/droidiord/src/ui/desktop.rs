@@ -46,6 +46,10 @@ impl DroidApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.desk.on {
+            let force_stop = force_stop.unwrap_or(self.shell.force_stop_on_launch);
+            return self.open_app_in_pane(package, label, form_factor, force_stop, window, cx);
+        }
         if self.shell.builtin_windows {
             let force_stop = force_stop.unwrap_or(self.shell.force_stop_on_launch);
             return self.open_app_in_app(package, label, form_factor, force_stop, window, cx);
@@ -271,6 +275,14 @@ impl DroidApp {
             .border_color(p.border)
             .bg(p.surface)
             .child(
+                Button::new("dex-desktop-mode")
+                    .small()
+                    .primary()
+                    .label("Desktop mode  Ctrl+Shift+D")
+                    .tooltip("Full-screen desktop: apps open as windows inside it")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.set_desktop_mode(true, window, cx))),
+            )
+            .child(
                 Button::new("dex-apps")
                     .small()
                     .primary()
@@ -375,7 +387,13 @@ impl DroidApp {
             )
     }
 
-    fn render_desktop_surface(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Wallpaper, icons, start menu and taskbar; in desktop mode also the app panes, over the
+    /// icons and under the start menu and the taskbar.
+    pub(crate) fn render_desktop_surface(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let p = theme::palette(cx);
         let shell = &self.shell;
         let serial = self.selected.clone().unwrap_or_default();
@@ -443,14 +461,17 @@ impl DroidApp {
         };
         let dim = alpha(gpui_kit::black(), shell.wallpaper_dim.min(80) as f32 / 100.0);
 
+        let panes = if self.desk.on { self.render_panes(cx) } else { Vec::new() };
         v_flex()
             .flex_1()
             .min_h_0()
+            .when(self.desk.on, |el| el.size_full())
             .relative()
             .overflow_hidden()
             .child(background)
             .child(div().absolute().top_0().left_0().size_full().bg(dim))
             .child(div().id("dex-grid").relative().flex_1().min_h_0().overflow_y_scroll().child(grid))
+            .children(panes)
             .when(self.start_menu_open, |el| el.child(self.render_start_menu(cx)))
             .child(self.render_taskbar(cx))
             .text_color(p.text)
@@ -831,6 +852,9 @@ impl DroidApp {
         let p = theme::palette(cx);
         let serial = self.selected.clone().unwrap_or_default();
         let mut items: Vec<String> = self.shell.pinned_packages.clone();
+        // In desktop mode the panes have buttons of their own.
+        let in_pane = |pkg: &str| self.desk.on && self.desk.panes.iter().any(|p| p.package.as_deref() == Some(pkg));
+        items.retain(|pkg| !in_pane(pkg));
         for w in self.dex_windows.iter().filter(|w| w.serial == serial) {
             if !items.contains(&w.package) {
                 items.push(w.package.clone());
@@ -904,6 +928,20 @@ impl DroidApp {
             .child(nav("task-back", "◀", keycode::BACK))
             .child(nav("task-home", "●", keycode::HOME))
             .child(nav("task-recents", "■", keycode::APP_SWITCH))
+            .children(self.desk.on.then(|| {
+                Button::new("task-start").xsmall().ghost().label("Apps").on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| {
+                        this.start_menu_open = !this.start_menu_open;
+                        if let Some(serial) = this.selected.clone()
+                            && !this.device_apps.contains_key(&serial)
+                        {
+                            this.load_apps(&serial, true, window, cx);
+                        }
+                        cx.notify();
+                    },
+                ))
+            }))
+            .children(if self.desk.on { self.render_pane_tasks(cx) } else { Vec::new() })
             .child(center)
             .children(battery.map(|b| chip(if b > 20 { theme::emerald() } else { theme::rose() }, format!("{b}%"))))
             .child(
@@ -917,6 +955,14 @@ impl DroidApp {
                             .child(now.format("%b %d").to_string()),
                     ),
             )
+            .children(self.desk.on.then(|| {
+                Button::new("task-exit-desktop")
+                    .xsmall()
+                    .ghost()
+                    .label("Exit")
+                    .tooltip("Leave desktop mode (Ctrl+Shift+D)")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.set_desktop_mode(false, window, cx)))
+            }))
             .text_color(p.text)
     }
 

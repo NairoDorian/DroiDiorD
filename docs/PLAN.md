@@ -456,3 +456,28 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   written as an `.ico` at build time (`brand::icon_ico`), so the tray, window, taskbar and file share it.
 - Checked: a debug build shows version 0.0.9, publisher and an embedded icon in its file properties.
   Not checked: the workflows on GitHub before this push; the lanes have never published.
+
+## Progress 2026-12-22 (desktop mode: apps as windows inside one desktop)
+- New mode (`apps/droidiord/src/ui/deskmode.rs`): "Desktop mode" in the Desktop tab, Ctrl+Shift+D or
+  the command palette turns the main window into a full-screen desktop (wallpaper, icons, start menu,
+  taskbar), the way Android-Dex's window becomes the desktop. Apps opened there become panes inside
+  the window instead of separate OS windows: each on its own virtual display through the built-in
+  engine, with a title bar (Back, minimize, maximize, close; double click maximizes), a resize grip,
+  dragging, stacking (a click brings a pane to the front and gives it the keyboard) and a taskbar
+  button per pane (click: front, or minimize when already in front). Exit returns to the normal
+  layout and the window's previous size; the panes keep running and show again on the way back.
+- `PhoneWindow` serves both cases: embedded, its screen size comes from the pane (`set_area`, which
+  resizes the virtual display after the same 250 ms pause), input is relative to where the screen was
+  painted (a canvas records the origin), and the navigation bar and window title are left to the pane.
+- Performance: one GPUI surface for every app. Each pane is a cached view (`Entity::cached`), so a
+  video frame re-renders its own pane; the desktop and the other panes are reused. Maximized panes
+  follow the window; others are kept reachable after a size change. A device that comes back
+  reconnects its panes as it does its windows.
+- Checked on the emulator (debug build): Settings and Chrome open as panes and stream together;
+  dragging the title bar moves a pane; the grip resized Settings and the app re-laid out to the new
+  display; a tap inside opened "Network & internet"; the taskbar raised a covered pane and minimized
+  the front one; maximize resized Chrome's display to the full desktop; Exit restored the window. No
+  warnings in the session log; about 2.5% of one core with two idle panes.
+- Not yet: the root view still renders once per frame of any pane (cheap with cached panes, not
+  measured under a busy video); Tab and Shift+Tab stay with the kit's focus cycling inside panes;
+  snapping to halves, pane positions remembered across runs, and audio.
