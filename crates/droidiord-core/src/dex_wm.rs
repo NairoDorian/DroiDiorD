@@ -22,6 +22,8 @@ mod imp {
     type LPARAM = isize;
 
     const ASFW_ANY: DWORD = 0xFFFF_FFFF;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
     const SW_MINIMIZE: i32 = 6;
     const SW_RESTORE: i32 = 9;
     const SWP_NOZORDER: UINT = 0x0004;
@@ -49,6 +51,7 @@ mod imp {
         fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
         fn SetForegroundWindow(hWnd: HWND) -> BOOL;
         fn BringWindowToTop(hWnd: HWND) -> BOOL;
+        fn GetForegroundWindow() -> HWND;
         fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: UINT) -> BOOL;
         fn SystemParametersInfoW(uiAction: UINT, uiParam: UINT, pvParam: *mut c_void, fWinIni: UINT) -> BOOL;
     }
@@ -122,6 +125,24 @@ mod imp {
         }
     }
 
+    /// Shows the window and brings it in front, or hides it (the app's own window, from the tray).
+    /// Sends messages to the window's thread: never call it from inside a GPUI update (AGENTS.md 6).
+    pub fn set_shown(hwnd: isize, shown: bool) {
+        unsafe {
+            if shown {
+                let _ = ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+                let _ = SetForegroundWindow(hwnd);
+            } else {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    /// Shown, not minimized, and the foreground window. Only reads state.
+    pub fn in_front(hwnd: isize) -> bool {
+        unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && GetForegroundWindow() == hwnd }
+    }
+
     pub fn work_area() -> (i32, i32, i32, i32) {
         let mut rect = RECT::default();
         let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect as *mut RECT as *mut c_void, 0) };
@@ -145,12 +166,16 @@ mod imp {
     pub fn set_bounds_pid(_pid: u32, _x: i32, _y: i32, _w: i32, _h: i32) -> bool {
         false
     }
+    pub fn set_shown(_hwnd: isize, _shown: bool) {}
+    pub fn in_front(_hwnd: isize) -> bool {
+        true
+    }
     pub fn work_area() -> (i32, i32, i32, i32) {
         (0, 0, 1920, 1040)
     }
 }
 
-pub use imp::{allow_set_foreground_any, focus_pid, minimize_pid, set_bounds_pid, work_area};
+pub use imp::{allow_set_foreground_any, focus_pid, in_front, minimize_pid, set_bounds_pid, set_shown, work_area};
 
 /// Arrange a slice of running `scrcpy` PIDs according to `layout`:
 /// - `"side-by-side"`: split screen horizontally across all windows

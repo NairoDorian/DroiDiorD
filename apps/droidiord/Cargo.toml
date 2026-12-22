@@ -25,6 +25,12 @@ serde_json.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 directories.workspace = true
+# The main window's native handle, for the tray's show and hide (same version GPUI uses).
+raw-window-handle = "0.6.2"
+
+[target.'cfg(windows)'.dependencies]
+# The tray icon and its menu (muda), as NodeVibeCode's Noodle uses it. No default features: they are Linux's.
+tray-icon = { version = "0.28.0", default-features = false }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

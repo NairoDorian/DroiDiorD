@@ -117,7 +117,7 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
    the scrcpy mirror (entry below).
 5. Virtual list for big folders in the Files tab — done 2026-12-22 (entry below).
 6. Command palette (Ctrl+K): tabs, devices, quick actions — done 2026-12-22 (entry below).
-7. Tray icon: show/hide, devices, quit.
+7. Tray icon: show/hide, devices, quit — done 2026-12-22 on Windows (entry below).
 
 **E. Later**
 - Audio in the built-in engine (raw or Opus stream to WASAPI).
@@ -426,3 +426,16 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - Checked in the app on the emulator: filtering to "Go to Files" and pressing Enter switched tabs,
   "Show logs" ran through its action, Escape closed the palette. The Ctrl+K key itself was not driven
   (posted test keys carry no modifier state).
+
+## Progress 2026-12-22 (roadmap D7: tray icon)
+- Windows: a tray icon (`tray-icon` 0.28 with its `muda` menus, as NodeVibeCode's Noodle uses it).
+  Left click shows the window, or hides it when it is in front. The menu: Show/Hide window, a Mirror
+  submenu with each online device (checked while it mirrors; a click starts or stops it), Quit.
+- Clicks reach the app through a channel; the menu is diffed against the last state shown and synced
+  on every render. Show and hide are `ShowWindow` calls run on the backend runtime, never inside a
+  GPUI update (AGENTS.md rule 6). The system-wide "show app" shortcut also brings back a hidden window.
+- Code: `apps/droidiord/src/tray.rs`; `dex_wm::set_shown` and `dex_wm::in_front` in core. Other OSes
+  log "no tray icon" and run without one.
+- Checked in the app: tray left clicks (posted to tray-icon's own window) hid and showed the main
+  window four times in a row. Not checked: the right-click menu itself (Mirror, Quit), and a dark menu
+  (Noodle's undocumented uxtheme ordinals were left out).

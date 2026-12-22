@@ -191,6 +191,10 @@ pub struct DroidApp {
     /// The command palette (Ctrl+K).
     pub palette: Entity<CommandState>,
     pub palette_open: bool,
+    /// The tray icon, where the OS has one; the main window's native handle; whether it is shown.
+    pub tray: Option<crate::tray::Tray>,
+    pub hwnd: Option<isize>,
+    pub window_shown: bool,
     pub logs: Logbook,
     pub log_open: bool,
     pub log_level: Option<Level>,
@@ -392,6 +396,9 @@ impl DroidApp {
             modal: None,
             palette: cx.new(|cx| CommandState::new(window, cx)),
             palette_open: false,
+            tray: None,
+            hwnd: None,
+            window_shown: true,
             logs: Logbook::default(),
             log_open: false,
             log_level: None,
@@ -423,6 +430,7 @@ impl DroidApp {
         app.show_advanced = app.store.setting_or("options.advanced", false);
         app.shell = app.store.shell_for(None);
         droidiord_core::hotkeys::start(&app.core);
+        app.start_tray(window, cx);
 
         // The backend's events, batched: one update and one render per burst.
         let pump = cx.spawn_in(window, async move |this, cx| {
@@ -1426,6 +1434,8 @@ impl DroidApp {
     /// A system-wide shortcut, pressed while any program has the focus.
     fn on_hotkey(&mut self, key: Hotkey, window: &mut Window, cx: &mut Context<Self>) {
         match key {
+            // Through the tray's path: it also brings back a window hidden in the tray.
+            Hotkey::ShowApp if self.hwnd.is_some() => self.show_window(true, window, cx),
             Hotkey::ShowApp => window.activate_window(),
             Hotkey::ToggleMirror => match self.selected.clone() {
                 Some(serial) if self.running.contains(&serial) => self.on_stop_mirror(&StopMirror, window, cx),

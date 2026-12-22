@@ -11,6 +11,7 @@ mod app;
 mod build_info;
 mod phone_window;
 mod theme;
+mod tray;
 mod ui;
 mod updates;
 

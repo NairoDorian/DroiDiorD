@@ -28,6 +28,8 @@ use widgets::{chip, hint};
 impl Render for DroidApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
+        // Every state change ends in a render, so the tray follows devices and mirrors from here.
+        self.sync_tray();
         let header = self.render_header(window, cx);
         let sidebar = self.render_sidebar(window, cx);
         let tabs = self.render_tab_bar(cx);
