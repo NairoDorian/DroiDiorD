@@ -6,6 +6,7 @@ pub mod feed;
 pub mod files;
 mod logs;
 mod mirror;
+mod palette;
 mod settings;
 mod sidebar;
 mod wall;
@@ -40,6 +41,7 @@ impl Render for DroidApp {
         };
         let dock = self.render_log_dock(window, cx);
         let modal = self.modal.clone().map(|m| self.render_modal(m, cx));
+        let palette = self.palette_open.then(|| self.render_palette(cx));
 
         div()
             .id("droidiord-root")
@@ -59,6 +61,7 @@ impl Render for DroidApp {
             .on_action(cx.listener(Self::on_screenshot))
             .on_action(cx.listener(Self::on_toggle_logs))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_toggle_palette))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.on_files_dropped(paths.paths().to_vec(), window, cx);
             }))
@@ -76,6 +79,7 @@ impl Render for DroidApp {
             )
             .child(dock)
             .children(modal)
+            .children(palette)
     }
 }
 
@@ -147,6 +151,11 @@ impl DroidApp {
                     .gap_2()
                     .child(tools)
                     .child(chip(if online > 0 { theme::emerald() } else { p.text_dim }, format!("{online} online")))
+                    .child(Button::new("open-palette").small().ghost().label("Commands  Ctrl+K").on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            this.on_toggle_palette(&crate::app::TogglePalette, window, cx)
+                        },
+                    )))
                     .child(
                         Button::new("toggle-logs")
                             .small()

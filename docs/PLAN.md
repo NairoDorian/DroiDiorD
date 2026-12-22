@@ -116,7 +116,7 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 4. scrcpy launch fallback ladder remembered per device (SCRCPY-Studio's idea) — done 2026-12-22 for
    the scrcpy mirror (entry below).
 5. Virtual list for big folders in the Files tab — done 2026-12-22 (entry below).
-6. Command palette (Ctrl+K): tabs, devices, quick actions.
+6. Command palette (Ctrl+K): tabs, devices, quick actions — done 2026-12-22 (entry below).
 7. Tray icon: show/hide, devices, quit.
 
 **E. Later**
@@ -412,3 +412,17 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   1000-row cap and its "Showing the first …" note are gone.
 - Rows now set `w_full()`; inside a uniform list they otherwise shrink to their content.
 - Checked on the Android 15 emulator with a folder of 3000 files: it opened and scrolled past row 1200.
+
+## Progress 2026-12-22 (roadmap D6: command palette)
+- Ctrl+K (also Ctrl+Shift+P) or the header's "Commands" button opens a palette built on
+  gpui-component's `Command`. It filters as you type; Enter or a click runs the row; Escape clears the
+  query, then closes.
+- Groups: Actions (start/stop mirroring, screenshot, send files, clipboard both ways, refresh devices,
+  Wi-Fi connect, show/hide logs), Devices (use or mirror/stop each online device; the selected one is
+  checked), Tabs (go to each tab; the current one is checked). Rows that need a device are disabled
+  without one. Rows bound to an existing action show its shortcut.
+- Code: `apps/droidiord/src/ui/palette.rs`. Rows are rebuilt on every render; a row's group index and
+  position map back to what it does.
+- Checked in the app on the emulator: filtering to "Go to Files" and pressing Enter switched tabs,
+  "Show logs" ran through its action, Escape closed the palette. The Ctrl+K key itself was not driven
+  (posted test keys carry no modifier state).

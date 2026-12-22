@@ -22,6 +22,7 @@ use droidiord_core::system::ToolInfo;
 use droidiord_core::{Core, CoreEvent, schema};
 use droidiord_update::BuildFacts;
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::command::CommandState;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, Image, KeyBinding, Subscription, Task, Window};
@@ -37,7 +38,7 @@ pub const KEY_CONTEXT: &str = "DroidApp";
 /// Start of the log line written when a mirror session exits.
 const EXIT_LINE: &str = "scrcpy exited with code";
 
-gpui_kit::actions!(droidiord, [StartMirror, StopMirror, TakeScreenshot, ToggleLogs, OpenSettings]);
+gpui_kit::actions!(droidiord, [StartMirror, StopMirror, TakeScreenshot, ToggleLogs, OpenSettings, TogglePalette]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -46,6 +47,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-s", TakeScreenshot, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-`", ToggleLogs, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-,", OpenSettings, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-k", TogglePalette, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-p", TogglePalette, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -185,6 +188,9 @@ pub struct DroidApp {
     pub tab: Tab,
     pub busy: HashSet<&'static str>,
     pub modal: Option<Modal>,
+    /// The command palette (Ctrl+K).
+    pub palette: Entity<CommandState>,
+    pub palette_open: bool,
     pub logs: Logbook,
     pub log_open: bool,
     pub log_level: Option<Level>,
@@ -384,6 +390,8 @@ impl DroidApp {
             tab: Tab::Mirror,
             busy: HashSet::new(),
             modal: None,
+            palette: cx.new(|cx| CommandState::new(window, cx)),
+            palette_open: false,
             logs: Logbook::default(),
             log_open: false,
             log_level: None,
