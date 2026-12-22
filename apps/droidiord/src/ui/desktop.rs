@@ -941,6 +941,14 @@ impl DroidApp {
                     },
                 ))
             }))
+            .children(self.desk.on.then(|| {
+                Button::new("task-phone")
+                    .xsmall()
+                    .ghost()
+                    .label("Phone")
+                    .tooltip("The phone's own screen in a window")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_screen_in_pane(window, cx)))
+            }))
             .children(if self.desk.on { self.render_pane_tasks(cx) } else { Vec::new() })
             .child(center)
             .children(battery.map(|b| chip(if b > 20 { theme::emerald() } else { theme::rose() }, format!("{b}%"))))

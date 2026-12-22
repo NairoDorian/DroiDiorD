@@ -40,11 +40,15 @@ const EXIT_LINE: &str = "scrcpy exited with code";
 
 gpui_kit::actions!(
     droidiord,
-    [StartMirror, StopMirror, TakeScreenshot, ToggleLogs, OpenSettings, TogglePalette, ToggleDesktopMode]
+    [StartMirror, StopMirror, TakeScreenshot, ToggleLogs, OpenSettings, TogglePalette, ToggleDesktopMode, NextPane]
 );
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        // Tab belongs to the Android app on a phone screen, not to the kit's focus cycling.
+        KeyBinding::new("tab", gpui_kit::NoAction, Some(crate::phone_window::KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", gpui_kit::NoAction, Some(crate::phone_window::KEY_CONTEXT)),
+        KeyBinding::new("alt-`", NextPane, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-m", StartMirror, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-x", StopMirror, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-s", TakeScreenshot, Some(KEY_CONTEXT)),

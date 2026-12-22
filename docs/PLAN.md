@@ -481,3 +481,24 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - Not yet: the root view still renders once per frame of any pane (cheap with cached panes, not
   measured under a busy video); Tab and Shift+Tab stay with the kit's focus cycling inside panes;
   snapping to halves, pane positions remembered across runs, and audio.
+
+## Progress 2026-12-22 (desktop mode: snapping, remembered panes, phone screen, Tab)
+- Snapping: a title-bar drag that brings the pointer to the left or right edge snaps the pane to that
+  half, the top edge maximizes; a tinted preview shows the target while dragging. A snapped pane comes
+  loose after a 6 px drag, back at its own size and held at the same point. Maximize and double click
+  use the same snap (`Snap::Full`), so a resized window keeps snapped panes filling their part.
+- Each app's pane rectangle and snap are kept in the `desk_layout` setting (per package; the phone
+  screen under `@screen`) on drag end, snap and close; the next pane of that app opens there.
+- Opening an app that already has a pane brings that pane forward instead of starting a second session
+  (a second virtual display would take the activity from the first).
+- "Phone" on the taskbar mirrors the phone's own screen in a pane (one per device).
+- Alt+` sends the front pane to the back and brings the next one forward.
+- Tab and Shift+Tab reach the phone: the phone screen has its own key context (`PhoneScreen`) where
+  the kit Root's Tab bindings are replaced by `NoAction`.
+- Checked on the emulator (debug build): Settings snapped left and Chrome snapped right, each app
+  re-laid out to its half; dragging Settings off the edge restored its size; closing and reopening
+  Settings put it back at the same rectangle; the Phone pane streamed the home screen and taps landed
+  at the right device coordinates; `dumpsys input` showed TAB key events on the Settings display.
+- Not checked: Alt+` (the test tool sends no Alt combinations). A busy picture (a running stopwatch)
+  cost noticeably more CPU in the debug build, most of it with the pane minimized, so frame decoding
+  and conversion dominate over drawing; numbers were taken on a busy machine and are only rough.

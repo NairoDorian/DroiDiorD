@@ -22,6 +22,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Key context of a phone screen; Tab and Shift+Tab are unbound there so they reach the phone
+/// (a desktop-mode pane sits inside the main window's kit Root).
+pub const KEY_CONTEXT: &str = "PhoneScreen";
 /// Height of the navigation bar under the screen.
 const BAR_HEIGHT: f32 = 40.0;
 /// Wait this long after the last window resize before resizing the display.
@@ -573,6 +576,7 @@ impl Render for PhoneWindow {
             .h(height)
             // No kit Root, so no themed background: the bar's light labels need a dark one.
             .bg(gpui_kit::black())
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))

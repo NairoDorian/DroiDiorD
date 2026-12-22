@@ -60,6 +60,7 @@ impl Render for DroidApp {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_palette))
             .on_action(cx.listener(Self::on_toggle_desktop_mode))
+            .on_action(cx.listener(Self::on_next_pane))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.on_files_dropped(paths.paths().to_vec(), window, cx);
             }))

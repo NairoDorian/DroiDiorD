@@ -5,9 +5,10 @@
 //! One GPUI window draws everything. Each pane's phone view is a cached view: a video frame
 //! repaints its own pane, and every other pane is reused from the frame before.
 
-use crate::app::{DroidApp, ToggleDesktopMode};
+use crate::app::{DroidApp, NextPane, ToggleDesktopMode};
 use crate::phone_window::{PhoneEvent, PhoneWindow};
 use crate::theme::{self, alpha};
+use droidiord_mirror::MirrorOptions;
 use droidiord_mirror::keys::keycode;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex};
@@ -18,6 +19,8 @@ use gpui_kit::{
     ParentElement as _, Pixels, Point, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     Window, canvas, div, px,
 };
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Height of the taskbar at the bottom of the desktop.
 pub const TASKBAR: f32 = 48.0;
@@ -29,9 +32,19 @@ const MIN_W: f32 = 240.0;
 const MIN_H: f32 = 160.0;
 /// How much of a pane stays on the desktop when it is dragged past an edge.
 const KEEP_VISIBLE: f32 = 96.0;
+/// A title-bar drag that brings the pointer this close to an edge snaps the pane there.
+const SNAP_EDGE: f32 = 8.0;
+/// A snapped pane comes loose once its title bar is dragged this far.
+const UNSNAP_DISTANCE: f32 = 6.0;
+/// Setting that keeps where each app's pane was, as a map of [`pane_key`] to [`Placement`].
+const LAYOUT_KEY: &str = "desk_layout";
+/// The phone's own screen (a pane without an app), on the taskbar and in the layout.
+const SCREEN_KEY: &str = "@screen";
+/// The phone screen pane's first size in logical pixels; the picture keeps its own ratio inside.
+const SCREEN_CLIENT: (f32, f32) = (432.0, 936.0);
 
 /// A rectangle in desktop coordinates (logical pixels; the desktop starts at the window's corner).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -56,6 +69,51 @@ impl Rect {
     }
 }
 
+/// Where a pane is snapped: half of the desktop, or all of it (maximized).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Snap {
+    Left,
+    Right,
+    Full,
+}
+
+impl Snap {
+    fn rect(self, area: (f32, f32)) -> Rect {
+        let half = (area.0 / 2.0).floor();
+        match self {
+            Snap::Left => Rect { x: 0.0, y: 0.0, w: half, h: area.1 },
+            Snap::Right => Rect { x: half, y: 0.0, w: area.0 - half, h: area.1 },
+            Snap::Full => Rect { x: 0.0, y: 0.0, w: area.0, h: area.1 },
+        }
+    }
+
+    /// The snap zone under the pointer during a title-bar drag: the top edge maximizes, the
+    /// side edges take a half.
+    fn at(pointer: (f32, f32), area: (f32, f32)) -> Option<Snap> {
+        if pointer.1 <= SNAP_EDGE {
+            Some(Snap::Full)
+        } else if pointer.0 <= SNAP_EDGE {
+            Some(Snap::Left)
+        } else if pointer.0 >= area.0 - SNAP_EDGE {
+            Some(Snap::Right)
+        } else {
+            None
+        }
+    }
+}
+
+/// Where an app's pane was, kept across runs: its own (unsnapped) rectangle and its snap.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Placement {
+    rect: Rect,
+    snap: Option<Snap>,
+}
+
+/// The layout key of a pane: its package, or [`SCREEN_KEY`] for the phone's own screen.
+fn pane_key(package: Option<&str>) -> String {
+    package.unwrap_or(SCREEN_KEY).to_string()
+}
+
 /// A desktop window holding one app (or the phone's screen).
 pub struct Pane {
     pub id: u64,
@@ -63,13 +121,23 @@ pub struct Pane {
     pub serial: String,
     pub package: Option<String>,
     pub label: String,
+    /// Where the pane is now.
     pub rect: Rect,
-    /// Set while maximized: where the pane goes back to.
-    pub restore: Option<Rect>,
+    /// Set while snapped: the snap, and the rectangle the pane goes back to.
+    pub snapped: Option<(Snap, Rect)>,
     pub minimized: bool,
     /// A session runs or is starting (from [`PhoneEvent::Live`]).
     pub live: bool,
     _events: Subscription,
+}
+
+impl Pane {
+    fn placement(&self) -> Placement {
+        match self.snapped {
+            Some((snap, free)) => Placement { rect: free, snap: Some(snap) },
+            None => Placement { rect: self.rect, snap: None },
+        }
+    }
 }
 
 /// A title-bar drag (move) or a grip drag (resize) in progress.
@@ -79,6 +147,8 @@ struct Drag {
     resize: bool,
     start: Point<Pixels>,
     from: Rect,
+    /// The snap zone under the pointer, shown as a preview and applied on release.
+    snap: Option<Snap>,
 }
 
 /// Desktop mode's state, kept in [`DroidApp::desk`].
@@ -89,11 +159,18 @@ pub struct Desk {
     pub panes: Vec<Pane>,
     drag: Option<Drag>,
     next_id: u64,
+    /// The desktop's size at the last layout pass.
+    area: (f32, f32),
 }
 
 impl Desk {
     fn index(&self, id: u64) -> Option<usize> {
         self.panes.iter().position(|p| p.id == id)
+    }
+
+    /// The pane showing `package` (or the screen, for `None`) of `serial`.
+    fn find(&self, serial: &str, package: Option<&str>) -> Option<u64> {
+        self.panes.iter().find(|p| p.serial == serial && p.package.as_deref() == package).map(|p| p.id)
     }
 
     /// The pane in front that is not minimized.
@@ -144,7 +221,8 @@ impl DroidApp {
         cx.notify();
     }
 
-    /// Opens `package` of the selected device in a new pane.
+    /// Opens `package` of the selected device in a pane, or brings its pane to the front: a
+    /// second session of the same app would take the activity from the first.
     pub fn open_app_in_pane(
         &mut self,
         package: String,
@@ -154,13 +232,57 @@ impl DroidApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_menu_open = false;
+        if let Some(serial) = self.selected.as_deref()
+            && let Some(id) = self.desk.find(serial, Some(&package))
+        {
+            return self.raise_pane(id, window, cx);
+        }
         let Some((options, client)) = self.app_session(package.clone(), form_factor, force_stop, window, cx) else {
             return;
         };
+        self.add_pane(options, Some(package), label, client, window, cx);
+    }
+
+    /// Mirrors the selected device's own screen in a pane (one per device).
+    pub fn open_screen_in_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.selected.clone() else {
+            self.warn(window, cx, "Connect and select a device first.");
+            return;
+        };
+        if let Some(id) = self.desk.find(&serial, None) {
+            return self.raise_pane(id, window, cx);
+        }
+        let label = self.device_label(&serial);
+        let options = MirrorOptions { serial, max_size: 1920, stay_awake: true, ..Default::default() };
+        self.add_pane(options, None, label, SCREEN_CLIENT, window, cx);
+    }
+
+    /// Starts `options` in a new pane in front: where this app's pane was last time, or
+    /// cascaded at the size that shows `client` (logical pixels) 1:1 when it fits.
+    fn add_pane(
+        &mut self,
+        options: MirrorOptions,
+        package: Option<String>,
+        label: String,
+        client: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let area = desk_area(window);
-        let (w, h) = first_size(client, area);
-        let (x, y) = self.desk.cascade();
-        let rect = Rect { x, y, w, h }.fitted(area);
+        let key = pane_key(package.as_deref());
+        let saved = self.store.setting_or::<HashMap<String, Placement>>(LAYOUT_KEY, HashMap::new()).remove(&key);
+        let (rect, snapped) = match saved {
+            Some(place) => {
+                let free = place.rect.fitted(area);
+                (place.snap.map_or(free, |snap| snap.rect(area)), place.snap.map(|snap| (snap, free)))
+            }
+            None => {
+                let (w, h) = first_size(client, area);
+                let (x, y) = self.desk.cascade();
+                (Rect { x, y, w, h }.fitted(area), None)
+            }
+        };
         let serial = options.serial.clone();
         let core = self.core.clone();
         let title = label.clone();
@@ -176,23 +298,48 @@ impl DroidApp {
                 }
             }
             PhoneEvent::DisplayResized(w, h) => {
-                let _ = app.store.set_app_size(&size_serial, &size_package, u32::from(*w), u32::from(*h));
+                if let Some(package) = &size_package {
+                    let _ = app.store.set_app_size(&size_serial, package, u32::from(*w), u32::from(*h));
+                }
             }
         });
         self.desk.panes.push(Pane {
             id,
             view,
             serial,
-            package: Some(package),
+            package,
             label,
             rect,
-            restore: None,
+            snapped,
             minimized: false,
             live: true,
             _events: events,
         });
-        self.start_menu_open = false;
-        cx.notify();
+        self.raise_pane(id, window, cx);
+    }
+
+    /// Keeps where a pane is for the next time its app opens.
+    fn remember_pane(&self, id: u64) {
+        let Some(pane) = self.desk.index(id).map(|i| &self.desk.panes[i]) else { return };
+        let mut layout = self.store.setting_or::<HashMap<String, Placement>>(LAYOUT_KEY, HashMap::new());
+        layout.insert(pane_key(pane.package.as_deref()), pane.placement());
+        if let Err(e) = self.store.set_setting(LAYOUT_KEY, &layout) {
+            tracing::warn!("could not save the desktop layout: {e}");
+        }
+    }
+
+    /// Alt+`: the pane in front goes to the back and the next one comes forward.
+    pub fn on_next_pane(&mut self, _: &NextPane, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.desk.on || self.desk.panes.len() < 2 {
+            return;
+        }
+        if let Some(front) = self.desk.front().and_then(|id| self.desk.index(id)) {
+            let pane = self.desk.panes.remove(front);
+            self.desk.panes.insert(0, pane);
+        }
+        if let Some(id) = self.desk.front() {
+            self.raise_pane(id, window, cx);
+        }
     }
 
     /// Brings a pane to the front (restoring it if minimized) and gives it the keyboard.
@@ -222,77 +369,95 @@ impl DroidApp {
     }
 
     fn toggle_maximize(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.desk.index(id) else { return };
+        let maximized = matches!(self.desk.panes[i].snapped, Some((Snap::Full, _)));
+        self.snap_pane(id, if maximized { None } else { Some(Snap::Full) }, window, cx);
+    }
+
+    /// Snaps a pane (to a half or the whole desktop), or takes it back to its own rectangle.
+    fn snap_pane(&mut self, id: u64, snap: Option<Snap>, window: &mut Window, cx: &mut Context<Self>) {
         let area = desk_area(window);
         let Some(i) = self.desk.index(id) else { return };
         let pane = &mut self.desk.panes[i];
-        pane.rect = match pane.restore.take() {
-            Some(rect) => rect.fitted(area),
-            None => {
-                pane.restore = Some(pane.rect);
-                Rect { x: 0.0, y: 0.0, w: area.0, h: area.1 }
-            }
-        };
+        let free = pane.placement().rect;
+        pane.snapped = snap.map(|snap| (snap, free));
+        pane.rect = snap.map_or(free.fitted(area), |snap| snap.rect(area));
         let (w, h) = pane.rect.screen();
         pane.view.update(cx, |view, cx| view.set_area(w, h, window, cx));
+        self.remember_pane(id);
         self.raise_pane(id, window, cx);
     }
 
     /// Closes a pane; dropping its view ends its session.
     fn close_pane(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.remember_pane(id);
         self.desk.panes.retain(|p| p.id != id);
         cx.notify();
     }
 
     fn start_drag(&mut self, id: u64, resize: bool, start: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = self.desk.index(id) else { return };
-        let pane = &self.desk.panes[i];
-        // Dragging a maximized pane's title bar is not a move.
-        if !resize && pane.restore.is_some() {
-            return self.raise_pane(id, window, cx);
-        }
-        self.desk.drag = Some(Drag { id, resize, start, from: pane.rect });
+        let from = self.desk.panes[i].rect;
+        self.desk.drag = Some(Drag { id, resize, start, from, snap: None });
         self.raise_pane(id, window, cx);
     }
 
     fn drag_to(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(drag) = self.desk.drag else { return };
+        let Some(mut drag) = self.desk.drag else { return };
         let Some(i) = self.desk.index(drag.id) else { return };
-        let (dx, dy) = (f32::from(position.x - drag.start.x), f32::from(position.y - drag.start.y));
+        let area = desk_area(window);
+        let pointer = (f32::from(position.x), f32::from(position.y));
+        let (dx, dy) = (pointer.0 - f32::from(drag.start.x), pointer.1 - f32::from(drag.start.y));
+        let pane = &mut self.desk.panes[i];
+        if let Some((_, free)) = pane.snapped {
+            if !drag.resize && dx.abs().max(dy.abs()) < UNSNAP_DISTANCE {
+                return;
+            }
+            // A snapped pane comes loose at its own size, under the pointer where it was held.
+            pane.snapped = None;
+            if !drag.resize {
+                let held = ((f32::from(drag.start.x) - drag.from.x) / drag.from.w).clamp(0.0, 1.0);
+                drag.from = Rect { x: f32::from(drag.start.x) - free.w * held, y: drag.from.y, ..free };
+            }
+        }
         let from = drag.from;
         let rect = if drag.resize {
             Rect { w: from.w + dx, h: from.h + dy, ..from }
         } else {
+            drag.snap = Snap::at(pointer, area);
             Rect { x: from.x + dx, y: from.y + dy, ..from }
         }
-        .fitted(desk_area(window));
-        let pane = &mut self.desk.panes[i];
-        if pane.rect == rect {
-            return;
-        }
-        pane.rect = rect;
-        pane.restore = None;
-        if drag.resize {
-            let (w, h) = rect.screen();
-            pane.view.update(cx, |view, cx| view.set_area(w, h, window, cx));
+        .fitted(area);
+        self.desk.drag = Some(drag);
+        if pane.rect != rect {
+            let resized = (pane.rect.w, pane.rect.h) != (rect.w, rect.h);
+            pane.rect = rect;
+            if resized {
+                let (w, h) = rect.screen();
+                pane.view.update(cx, |view, cx| view.set_area(w, h, window, cx));
+            }
         }
         cx.notify();
     }
 
-    fn end_drag(&mut self, cx: &mut Context<Self>) {
-        if self.desk.drag.take().is_some() {
-            cx.notify();
+    fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.desk.drag.take() else { return };
+        match drag.snap {
+            Some(snap) => self.snap_pane(drag.id, Some(snap), window, cx),
+            None => self.remember_pane(drag.id),
         }
+        cx.notify();
     }
 
     /// Keeps panes on the desktop after the window changed size (entering full screen, say):
-    /// maximized panes follow it, the others stay reachable.
+    /// snapped panes follow it, the others stay reachable.
     pub(crate) fn fit_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let area = desk_area(window);
+        self.desk.area = area;
         for pane in &mut self.desk.panes {
-            let rect = if pane.restore.is_some() {
-                Rect { x: 0.0, y: 0.0, w: area.0, h: area.1 }
-            } else {
-                pane.rect.fitted(area)
+            let rect = match pane.snapped {
+                Some((snap, _)) => snap.rect(area),
+                None => pane.rect.fitted(area),
             };
             if rect != pane.rect {
                 pane.rect = rect;
@@ -312,10 +477,29 @@ impl DroidApp {
             .filter(|p| !p.minimized)
             .map(|pane| self.render_pane(pane, front == Some(pane.id), cx))
             .collect();
-        if self.desk.drag.is_some() {
+        if let Some(drag) = self.desk.drag {
+            // The snap preview goes under the dragged pane, which is in front.
+            if let Some(snap) = drag.snap {
+                out.insert(out.len().saturating_sub(1), Self::render_snap_preview(snap.rect(self.desk.area), cx));
+            }
             out.push(Self::drag_listeners(cx).into_any_element());
         }
         out
+    }
+
+    fn render_snap_preview(r: Rect, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        div()
+            .absolute()
+            .left(px(r.x + 6.0))
+            .top(px(r.y + 6.0))
+            .w(px(r.w - 12.0))
+            .h(px(r.h - 12.0))
+            .rounded(px(12.0))
+            .border_2()
+            .border_color(alpha(p.accent, 0.7))
+            .bg(alpha(p.accent, 0.18))
+            .into_any_element()
     }
 
     fn render_pane(&self, pane: &Pane, focused: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -434,9 +618,9 @@ impl DroidApp {
                         on_move.update(cx, |app, cx| app.drag_to(event.position, window, cx));
                     }
                 });
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
                     if phase.bubble() {
-                        app.update(cx, |app, cx| app.end_drag(cx));
+                        app.update(cx, |app, cx| app.end_drag(window, cx));
                     }
                 });
             },
@@ -494,6 +678,23 @@ mod tests {
         assert_eq!(r.y, 0.0, "the title bar never goes above the desktop");
         let r = Rect { x: 5000.0, y: 5000.0, w: 400.0, h: 300.0 }.fitted(area);
         assert_eq!((r.x, r.y), (1000.0 - KEEP_VISIBLE, 700.0 - TITLE));
+    }
+
+    #[test]
+    fn edges_snap_to_halves_and_the_top_maximizes() {
+        let area = (1921.0, 1032.0);
+        assert_eq!(Snap::at((0.0, 500.0), area), Some(Snap::Left));
+        assert_eq!(Snap::at((1920.0, 500.0), area), Some(Snap::Right));
+        assert_eq!(Snap::at((900.0, 0.0), area), Some(Snap::Full));
+        assert_eq!(Snap::at((0.0, 0.0), area), Some(Snap::Full), "the top corner maximizes");
+        assert_eq!(Snap::at((900.0, 500.0), area), None);
+        // The halves cover the desktop without a gap or an overlap.
+        let (l, r) = (Snap::Left.rect(area), Snap::Right.rect(area));
+        assert_eq!((l.x + l.w, r.x + r.w, l.h), (r.x, area.0, area.1));
+        // The layout setting keeps a snapped pane's own rectangle.
+        let json = serde_json::to_string(&Placement { rect: l, snap: Some(Snap::Left) }).unwrap();
+        let back: Placement = serde_json::from_str(&json).unwrap();
+        assert_eq!((back.rect, back.snap), (l, Some(Snap::Left)));
     }
 
     #[test]
