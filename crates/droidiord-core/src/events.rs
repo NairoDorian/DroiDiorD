@@ -23,4 +23,6 @@ pub enum CoreEvent {
     BinaryDownload { stage: String, percent: u8 },
     /// A system-wide shortcut was pressed (see [`crate::hotkeys`]).
     Hotkey(crate::hotkeys::Hotkey),
+    /// The phone's notifications changed (pushed by the companion app, see [`crate::companion::watch`]).
+    PhoneChanged { serial: String },
 }

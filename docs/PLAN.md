@@ -260,8 +260,7 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   When the companion fails (access turned off), it says so with a Repair button and dumpsys stands in.
 - Checked on the Android 15 emulator through the GUI: install, reply to an SMS, Mark as read, Dismiss.
 - Gate green, 131 tests.
-- Next for the companion: live push instead of the 30 s poll (`adb forward` to a local socket with a uid check),
-  media artwork, "Share to PC", clipboard without focus tricks. A release key for the companion once releases
+- Next for the companion: live push instead of the 30 s poll (done 2026-12-22, entry below), media artwork, "Share to PC", clipboard without focus tricks. A release key for the companion once releases
   ship it.
 
 ## Progress 2026-12-22 (roadmap C4: delete, rename, new folder in the Files tab)
@@ -322,5 +321,24 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   mirrored, and Stop saved it. A toast confirmed it, the override was cleared and the CLI no longer had
   the encoder.
 - Not covered: desktop-mode app windows and the built-in engine.
+- Gate green, 138 tests.
+
+## Progress 2026-12-22 (own repository; companion live push)
+- DroiDiorD is now its own repository, https://github.com/NairoDorian/DroiDiorD (public, Apache-2.0). The
+  OMEGUI repository ignores the folder. The pre-commit hook runs the gate from the repository root.
+  `.gitattributes` keeps LF line endings.
+- Companion version 2: the notification listener also listens on the abstract socket
+  `deskhelper.companion`. It accepts only uid 2000 (adb shell) and 0, and writes the line `changed` when a
+  notification is posted or removed. No notification data goes over the socket.
+- `companion::watch`: it first updates an older companion, then opens `adb forward tcp:0 localabstract:…`,
+  connects and removes the forward. Each `changed` line becomes `CoreEvent::PhoneChanged`. The app batches
+  pushes that arrive within 400 ms into one re-read. The 30 s poll stays: it is the fallback, and it also
+  reads media and quick settings. A dropped connection is opened again by the next read that finds the
+  companion active.
+- A notification whose text changes under the same key (a new message in the same conversation) is now
+  announced on the PC too. Before, only new keys were.
+- Checked on the Android 15 emulator: the installed version 1 was updated to 2 on its own. One shell
+  client was connected and no forward was left. Two SMS from the same number each showed a PC toast within
+  3 s.
 - Gate green, 138 tests.
 

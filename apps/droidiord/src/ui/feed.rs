@@ -6,6 +6,7 @@ use super::widgets::{heading, hint};
 use crate::app::{DroidApp, Modal};
 use crate::theme::{self, alpha};
 use droidiord_core::companion::{self, Status as Companion};
+use droidiord_core::logbook::Level;
 use droidiord_core::media::MediaSession;
 use droidiord_core::notifications::PhoneNotification;
 use droidiord_core::quick::{self, QuickState, Toggle};
@@ -25,9 +26,10 @@ const SHOWN: usize = 8;
 /// New phone notifications shown as PC toasts per read; more would bury the window.
 const MAX_TOASTS: usize = 3;
 
-/// Notifications in `now` that `before` did not have, leaving out ongoing ones (music, downloads).
+/// Notifications in `now` that `before` did not have, or whose text changed (a new message in the same
+/// conversation keeps its key), leaving out ongoing ones (music, downloads).
 fn new_notifications(before: &[PhoneNotification], now: &[PhoneNotification]) -> Vec<PhoneNotification> {
-    now.iter().filter(|n| !n.ongoing && !before.iter().any(|b| b.key == n.key)).cloned().collect()
+    now.iter().filter(|n| !n.ongoing && !before.iter().any(|b| b.key == n.key && b.text == n.text)).cloned().collect()
 }
 
 #[derive(Default)]
@@ -41,6 +43,10 @@ pub struct PhoneFeed {
     pub loaded: bool,
     /// When the last read started; a read in flight counts, so polls never stack.
     pub fetched: Option<Instant>,
+    /// The companion's push connection is open (or opening).
+    pub watching: bool,
+    /// A pushed change waits for its re-read; later pushes join it.
+    pub change_queued: bool,
 }
 
 impl DroidApp {
@@ -61,6 +67,7 @@ impl DroidApp {
             move |app, ((notifications, companion), media, quick), window, cx| {
                 let feed = app.phone_feed.entry(key.clone()).or_default();
                 let mut fresh = Vec::new();
+                let watch = companion == Companion::Active && !feed.watching;
                 feed.companion = companion;
                 feed.error = notifications.as_ref().err().map(|e| e.to_string());
                 if let Ok(list) = notifications {
@@ -85,8 +92,46 @@ impl DroidApp {
                     app.logs.push_with_level("phone", &text, droidiord_core::logbook::Level::Info);
                     app.info(window, cx, text);
                 }
+                if watch {
+                    app.watch_companion(key, window, cx);
+                }
             },
         );
+    }
+
+    /// Opens the companion's push connection; the 30 s poll stays as the fallback and for media and
+    /// quick settings. A closed connection is opened again by the next read that finds the companion.
+    fn watch_companion(&mut self, serial: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.phone_feed.entry(serial.clone()).or_default().watching = true;
+        let core = self.core.clone();
+        let target = serial.clone();
+        self.run(window, cx, companion::watch(core, target), move |app, result, _, _| {
+            if let Some(feed) = app.phone_feed.get_mut(&serial) {
+                feed.watching = false;
+            }
+            if let Err(e) = result {
+                app.logs.push_with_level("companion", &format!("{serial}: no live updates: {e}"), Level::Warn);
+            }
+        });
+    }
+
+    /// The companion pushed a change: re-read once the burst is over.
+    pub fn on_phone_changed(&mut self, serial: String, window: &mut Window, cx: &mut Context<Self>) {
+        let feed = self.phone_feed.entry(serial.clone()).or_default();
+        if feed.change_queued {
+            return;
+        }
+        feed.change_queued = true;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if let Some(feed) = app.phone_feed.get_mut(&serial) {
+                    feed.change_queued = false;
+                }
+                app.refresh_phone_feed(&serial, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Switches a quick setting, shows it at once, then re-reads what the phone made of it.
@@ -486,5 +531,10 @@ mod tests {
         let now = [note("a", false), note("b", false), note("music", true)];
         let fresh: Vec<_> = new_notifications(&before, &now).into_iter().map(|n| n.key).collect();
         assert_eq!(fresh, ["b"]);
+
+        let mut updated = note("a", false);
+        updated.text = "second message".into();
+        let fresh: Vec<_> = new_notifications(&before, &[updated]).into_iter().map(|n| n.key).collect();
+        assert_eq!(fresh, ["a"]);
     }
 }

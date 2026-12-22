@@ -2,17 +2,21 @@
 //! `cargo xtask companion`). Installed from the PC only when the user asks. With notification access, which
 //! the PC grants over adb with no tap on the phone, it dismisses notifications, presses their buttons and
 //! sends replies: things plain adb cannot do. Calls go through `am broadcast` to a receiver that only the
-//! adb shell may call (`android.permission.DUMP`), so it opens no socket and no other app can use it.
+//! adb shell may call (`android.permission.DUMP`), so no other app can use it. Changes are pushed back
+//! over an abstract socket that only the adb shell may connect to ([`watch`]); it carries no data.
 
 use crate::device::{adb_checked, run_shell};
 use crate::error::{Error, Result};
 use crate::files::sh_quote;
 use crate::notifications::PhoneNotification;
+use crate::{Core, CoreEvent};
 
 const APK: &[u8] = include_bytes!("../assets/companion.apk");
 /// The APK's version code. Bump it with every change to `android/companion`; older installs are replaced.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const PACKAGE: &str = "deskhelper.companion";
+/// The companion's abstract socket (`Listener.SOCKET`).
+const SOCKET: &str = "localabstract:deskhelper.companion";
 const LISTENER: &str = "deskhelper.companion/deskhelper.companion.Listener";
 const NOT_INSTALLED: &str = "the companion app is not installed";
 
@@ -104,6 +108,30 @@ fn fill_from_dump(list: &mut [PhoneNotification], dump: &[PhoneNotification]) {
             action.title.clone_from(&seen.title);
         }
     }
+}
+
+/// Updates an older companion, then emits [`CoreEvent::PhoneChanged`] for each change it pushes, until
+/// the connection drops (phone unplugged, companion stopped). Returns at once when nothing listens.
+pub async fn watch(core: Core, serial: String) -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+
+    if installed_version(&serial).await?.is_some_and(|v| v < VERSION) {
+        install(&serial).await?;
+        core.emit(CoreEvent::Log { source: "companion".into(), line: format!("updated on {serial} to {VERSION}") });
+    }
+    let out = adb_checked(&serial, &["forward", "tcp:0", SOCKET]).await?;
+    let port: u16 =
+        out.trim().parse().map_err(|_| Error::other(format!("adb forward gave no port: {}", out.trim())))?;
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+    // The forward is only needed to connect; the connection outlives it.
+    let _ = adb_checked(&serial, &["forward", "--remove", &format!("tcp:{port}")]).await;
+    let mut lines = tokio::io::BufReader::new(stream?).lines();
+    while let Some(line) = lines.next_line().await? {
+        if line == "changed" {
+            core.emit(CoreEvent::PhoneChanged { serial: serial.clone() });
+        }
+    }
+    Ok(())
 }
 
 pub async fn dismiss(serial: &str, key: &str) -> Result<()> {
