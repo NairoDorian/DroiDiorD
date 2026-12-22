@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 
 use crate::error::{Error, Result};
 
@@ -46,6 +50,129 @@ pub async fn pull(serial: &str, remote: &str, local_dir: &Path) -> Result<PathBu
     let local = free_path(local_dir, name);
     crate::device::adb_checked(serial, &["pull", remote, &local.to_string_lossy()]).await?;
     Ok(local)
+}
+
+/// Shared between a running [`push_tracked`] and the UI.
+#[derive(Debug, Default)]
+pub struct PushProgress {
+    /// Bytes to copy; 0 until the PC side has been measured.
+    pub total: AtomicU64,
+    /// Bytes that have arrived on the phone so far.
+    pub sent: AtomicU64,
+    /// Set to stop the copy.
+    pub cancel: AtomicBool,
+}
+
+impl PushProgress {
+    /// Percent done, held below 100 until the copy has finished.
+    pub fn percent(&self) -> u8 {
+        let total = self.total.load(Ordering::Relaxed);
+        if total == 0 {
+            return 0;
+        }
+        (self.sent.load(Ordering::Relaxed).min(total) * 99 / total) as u8
+    }
+}
+
+/// How often a running push checks the size on the phone and the cancel switch.
+const PUSH_POLL: Duration = Duration::from_millis(700);
+
+/// Copies a PC file or folder into `dir` on the device with `adb push`, updating `progress`.
+/// Returns `false` when cancelled. adb prints no progress when its output is not a terminal,
+/// so the size that has arrived on the phone is polled instead. A cancelled copy is removed
+/// if it was not on the phone before; one that replaced or merged into an existing entry stays.
+pub async fn push_tracked(serial: &str, local: &Path, dir: &str, progress: &PushProgress) -> Result<bool> {
+    let name = local.file_name().ok_or_else(|| Error::other("nothing to copy"))?.to_string_lossy().to_string();
+    let target = join(dir, &name);
+    let measured = local.to_path_buf();
+    let total = tokio::task::spawn_blocking(move || local_size(&measured)).await.unwrap_or(0);
+    progress.total.store(total, Ordering::Relaxed);
+    let before = remote_size(serial, &target).await;
+    // adb replaces a file from the start, but a folder merges into what is already there.
+    let baseline = match before {
+        Ok(Some(size)) if local.is_dir() => size,
+        _ => 0,
+    };
+    let finished = run_push(serial, local, dir, &target, baseline, progress).await?;
+    if finished {
+        progress.sent.store(total, Ordering::Relaxed);
+    } else if matches!(before, Ok(None)) {
+        // Only what this copy created; a failed probe keeps everything.
+        let _ = delete(serial, &target).await;
+    }
+    Ok(finished)
+}
+
+async fn run_push(
+    serial: &str,
+    local: &Path,
+    dir: &str,
+    target: &str,
+    baseline: u64,
+    progress: &PushProgress,
+) -> Result<bool> {
+    let adb = crate::adb::require_adb()?;
+    let mut child = crate::process::tokio_command(&adb)
+        .args(["-s", serial, "push"])
+        .arg(local)
+        .arg(format!("{}/", dir.trim_end_matches('/')))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stderr = child.stderr.take();
+    let mut errors = String::new();
+    let mut tick = tokio::time::interval(PUSH_POLL);
+    let status = {
+        let mut done = Box::pin(async {
+            if let Some(pipe) = stderr.as_mut() {
+                let _ = pipe.read_to_string(&mut errors).await;
+            }
+            child.wait().await
+        });
+        loop {
+            tokio::select! {
+                status = &mut done => break Some(status?),
+                _ = tick.tick() => {
+                    if progress.cancel.load(Ordering::Relaxed) {
+                        break None;
+                    }
+                    let size = remote_size(serial, target).await.ok().flatten().unwrap_or(0);
+                    progress.sent.store(size.saturating_sub(baseline), Ordering::Relaxed);
+                }
+            }
+        }
+    };
+    let Some(status) = status else {
+        let _ = child.kill().await;
+        return Ok(false);
+    };
+    if status.success() { Ok(true) } else { Err(Error::Other(errors.trim().to_string())) }
+}
+
+/// Total bytes of the files at `path` on the device; `Ok(None)` when nothing is there,
+/// `Err` when adb could not tell.
+async fn remote_size(serial: &str, path: &str) -> Result<Option<u64>> {
+    let path = sh_quote(path);
+    // `true`: an unreadable subfolder makes `find` fail, but the sizes it printed still count.
+    let script = format!("if [ -e {path} ]; then echo here; find {path} -type f -exec stat -c %s {{}} +; fi; true");
+    Ok(parse_sizes(&crate::device::run_shell(serial, &script).await?))
+}
+
+/// `here` then one size per line, as the probe in [`remote_size`] prints them.
+fn parse_sizes(output: &str) -> Option<u64> {
+    let mut lines = output.lines().map(str::trim);
+    lines.next().filter(|l| *l == "here")?;
+    Some(lines.filter_map(|l| l.parse::<u64>().ok()).sum())
+}
+
+/// Bytes of a PC file, or of every file under a folder. Unreadable entries count as 0.
+fn local_size(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    std::fs::read_dir(path).map(|dir| dir.flatten().map(|e| local_size(&e.path())).sum()).unwrap_or(0)
 }
 
 /// Deletes `path` on the device, a whole folder included. Refuses `/` and top-level
@@ -239,6 +366,28 @@ ls: /sdcard/missing: No such file or directory
         }
         let taken = taken_as_error(Err(Error::Other("taken\n".into())), "a ");
         assert_eq!(taken.unwrap_err().to_string(), "a already exists in this folder");
+    }
+
+    #[test]
+    fn push_progress_reads_the_phone_probe() {
+        assert_eq!(parse_sizes(""), None);
+        assert_eq!(parse_sizes("here\n"), Some(0));
+        assert_eq!(parse_sizes("here\r\n1048576\r\nfind: ./x: Permission denied\n24\n"), Some(1_048_600));
+        let progress = PushProgress::default();
+        assert_eq!(progress.percent(), 0);
+        progress.total.store(200, Ordering::Relaxed);
+        progress.sent.store(100, Ordering::Relaxed);
+        assert_eq!(progress.percent(), 49);
+        progress.sent.store(500, Ordering::Relaxed);
+        assert_eq!(progress.percent(), 99);
+
+        let dir = std::env::temp_dir().join(format!("files-local-size-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("sub").join("b"), [0u8; 5]).unwrap();
+        assert_eq!(local_size(&dir), 15);
+        assert_eq!(local_size(&dir.join("a")), 10);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

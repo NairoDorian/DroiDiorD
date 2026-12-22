@@ -203,6 +203,8 @@ pub struct DroidApp {
     pub app_icons: HashMap<String, HashMap<String, std::path::PathBuf>>,
     /// Files tab: the folder shown for each device.
     pub files: HashMap<String, crate::ui::files::FilesView>,
+    /// PC-to-phone copies waiting, running or finished.
+    pub transfers: crate::ui::files::Transfers,
     pub start_menu_open: bool,
     pub open_folder: Option<String>,
 
@@ -394,6 +396,7 @@ impl DroidApp {
             phone_feed: HashMap::new(),
             app_icons: HashMap::new(),
             files: HashMap::new(),
+            transfers: Default::default(),
             start_menu_open: false,
             open_folder: None,
             apps_include_system: false,
@@ -1232,15 +1235,25 @@ impl DroidApp {
             self.warn(window, cx, "Select a device first.");
             return;
         }
-        let push_target = self.config.control.push_target.clone();
-        for path in paths {
+        let (apks, others): (Vec<_>, Vec<_>) =
+            paths.into_iter().partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")));
+        if !others.is_empty() {
+            let dir = self.config.control.push_target.clone().filter(|d| !d.trim().is_empty());
+            let dir = dir.unwrap_or_else(|| "/sdcard/Download".into());
+            self.info(
+                window,
+                cx,
+                format!("Copying {} item(s) to {dir}. The Files tab shows the progress.", others.len()),
+            );
+            for serial in &serials {
+                self.queue_push(serial.clone(), others.clone(), dir.clone(), window, cx);
+            }
+        }
+        for path in apks {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let is_apk = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk"));
             let local = path.display().to_string();
             let targets = serials.clone();
-            let dest = push_target.clone();
-            let label = name.clone();
-            self.info(window, cx, if is_apk { format!("Installing {name}…") } else { format!("Pushing {name}…") });
+            self.info(window, cx, format!("Installing {name}…"));
             self.run(
                 window,
                 cx,
@@ -1248,12 +1261,7 @@ impl DroidApp {
                     let mut ok = 0usize;
                     let mut last_error = None;
                     for serial in &targets {
-                        let result = if is_apk {
-                            droidiord_core::device::install_apk(serial, &local).await
-                        } else {
-                            droidiord_core::device::push_file(serial, &local, dest.as_deref()).await
-                        };
-                        match result {
+                        match droidiord_core::device::install_apk(serial, &local).await {
                             Ok(_) => ok += 1,
                             Err(e) => last_error = Some(e.to_string()),
                         }
@@ -1261,12 +1269,8 @@ impl DroidApp {
                     (ok, targets.len(), last_error)
                 },
                 move |app, (ok, total, last_error), window, cx| match last_error {
-                    None => app.success(
-                        window,
-                        cx,
-                        format!("{} {label} on {ok}/{total} device(s)", if is_apk { "Installed" } else { "Pushed" }),
-                    ),
-                    Some(e) => app.error(window, cx, format!("{label}: {ok}/{total} succeeded. Last error: {e}")),
+                    None => app.success(window, cx, format!("Installed {name} on {ok}/{total} device(s)")),
+                    Some(e) => app.error(window, cx, format!("{name}: {ok}/{total} succeeded. Last error: {e}")),
                 },
             );
         }

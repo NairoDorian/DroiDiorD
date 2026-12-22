@@ -272,7 +272,7 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - Checked on the Android 15 emulator through the GUI: rename a folder, the name-clash error, delete a folder with
   files in it, create a folder with a space in its name.
 - Gate green, 132 tests.
-- Still open in C4: a push queue with progress.
+- Still open in C4: a push queue with progress (done later the same day, see below).
 
 ## Progress 2026-12-22 (roadmap D3: per-app mute)
 - `droidiord_core::apps::set_muted` sets the PLAY_AUDIO app op: `ignore` to mute, `allow` to unmute.
@@ -342,3 +342,18 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   3 s.
 - Gate green, 138 tests.
 
+
+## Progress 2026-12-22 (roadmap C4 done: copy queue with progress)
+- Copies from the PC to the phone go through a queue: files dropped on the Files tab, "Copy files here…",
+  and non-APK files from the Install APK / push file button (into the push target, else
+  `/sdcard/Download`). One copy runs per device at a time. APKs still install at once, without the queue.
+- `adb push` prints no progress when its output is not a terminal. `files::push_tracked` therefore polls
+  the size on the phone every 700 ms (`find … -exec stat -c %s`) against the size measured on the PC. For a
+  folder that already exists, the size it had before is subtracted. Percent stays below 100 until adb exits.
+- The Files tab lists the device's copies with a bar, bytes copied, Cancel, and Clear once all are
+  finished. Cancel kills adb. A cancelled copy is deleted only if nothing was at that path before; if the
+  check failed, nothing is deleted.
+- `device::push_file` was removed; its only caller now queues.
+- Checked on the Android 15 emulator with a temporary test: a 300 MB file showed progress from 0 to 95 %, a
+  folder with a subfolder arrived whole, and a copy cancelled after 1.5 s left no file behind. Not checked:
+  the panel on screen (drag and drop cannot be scripted here).

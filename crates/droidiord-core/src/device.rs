@@ -1,4 +1,5 @@
-//! Per-device tools over adb: screenshot, install, push, telemetry, clipboard, input.
+//! Per-device tools over adb: screenshot, install, telemetry, clipboard, input.
+//! Copying files to the phone lives in [`crate::files::push_tracked`].
 
 use crate::adb::{combined_output, require_adb};
 use crate::error::{Error, Result};
@@ -62,12 +63,6 @@ pub(crate) async fn adb_checked(serial: &str, args: &[&str]) -> Result<String> {
 /// `adb install -r <apk>`. Returns the command output.
 pub async fn install_apk(serial: &str, apk_path: &str) -> Result<String> {
     adb_checked(serial, &["install", "-r", apk_path]).await
-}
-
-/// `adb push <local> <remote>`; the remote defaults to `/sdcard/Download/`.
-pub async fn push_file(serial: &str, local_path: &str, remote_path: Option<&str>) -> Result<String> {
-    let dest = remote_path.filter(|p| !p.trim().is_empty()).unwrap_or("/sdcard/Download/");
-    adb_checked(serial, &["push", local_path, dest]).await
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

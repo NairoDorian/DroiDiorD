@@ -4,18 +4,61 @@
 use super::widgets::hint;
 use crate::app::{DroidApp, Modal, Tab};
 use crate::theme::{self, alpha};
-use droidiord_core::files::{self, EntryKind, RemoteEntry};
+use droidiord_core::files::{self, EntryKind, PushProgress, RemoteEntry};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, ElementId, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// shortcut: a plain list draws every row; past this many it stops. Virtualize in plan phase 6.
 const MAX_ROWS: usize = 1000;
+
+/// PC-to-phone copies, oldest first, for every device.
+#[derive(Default)]
+pub struct Transfers {
+    pub items: Vec<Transfer>,
+    next_id: u64,
+    /// A redraw timer runs while a copy does.
+    ticking: bool,
+}
+
+pub struct Transfer {
+    pub id: u64,
+    pub serial: String,
+    pub local: PathBuf,
+    /// The phone folder it goes into.
+    pub dir: String,
+    pub progress: Arc<PushProgress>,
+    pub state: TransferState,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TransferState {
+    Queued,
+    Running,
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
+impl Transfer {
+    fn is_active(&self) -> bool {
+        matches!(self.state, TransferState::Queued | TransferState::Running)
+    }
+
+    fn name(&self) -> String {
+        self.local.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+    }
+}
 
 pub struct FilesView {
     pub dir: String,
@@ -81,31 +124,119 @@ impl DroidApp {
         cx: &mut Context<Self>,
     ) {
         let dir = self.files.get(&serial).map(|v| v.dir.clone()).unwrap_or_else(|| FilesView::default().dir);
-        let count = paths.len();
-        self.info(window, cx, format!("Copying {count} item(s) to {dir}…"));
-        let target = serial.clone();
-        let dest = format!("{}/", dir.trim_end_matches('/'));
-        self.run(
-            window,
-            cx,
-            async move {
-                let mut failed = Vec::new();
-                for path in &paths {
-                    let result = droidiord_core::device::push_file(&target, &path.to_string_lossy(), Some(&dest)).await;
-                    if let Err(e) = result {
-                        failed.push(e.to_string());
-                    }
+        self.queue_push(serial, paths, dir, window, cx);
+    }
+
+    /// Queues PC files or folders for copying into `dir` on the phone. One copy runs per
+    /// device at a time; the Files tab shows the queue.
+    pub fn queue_push(
+        &mut self,
+        serial: String,
+        paths: Vec<PathBuf>,
+        dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let queue = &mut self.transfers;
+        // A new batch on an idle device starts a fresh list.
+        if !queue.items.iter().any(|t| t.serial == serial && t.is_active()) {
+            queue.items.retain(|t| t.serial != serial);
+        }
+        for local in paths {
+            queue.next_id += 1;
+            let id = queue.next_id;
+            let (serial, dir, state) = (serial.clone(), dir.clone(), TransferState::Queued);
+            queue.items.push(Transfer { id, serial, local, dir, progress: Arc::default(), state });
+        }
+        self.pump_transfers(window, cx);
+    }
+
+    /// Starts the next queued copy of every device that has none running.
+    fn pump_transfers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut busy: HashSet<String> = self
+            .transfers
+            .items
+            .iter()
+            .filter(|t| t.state == TransferState::Running)
+            .map(|t| t.serial.clone())
+            .collect();
+        let mut starting = Vec::new();
+        for t in &mut self.transfers.items {
+            if t.state == TransferState::Queued && busy.insert(t.serial.clone()) {
+                t.state = TransferState::Running;
+                starting.push((t.id, t.serial.clone(), t.local.clone(), t.dir.clone(), t.progress.clone()));
+            }
+        }
+        for (id, serial, local, dir, progress) in starting {
+            self.run(
+                window,
+                cx,
+                async move { files::push_tracked(&serial, &local, &dir, &progress).await },
+                move |app, result, window, cx| app.on_push_done(id, result, window, cx),
+            );
+            self.tick_transfers(window, cx);
+        }
+    }
+
+    fn on_push_done(
+        &mut self,
+        id: u64,
+        result: droidiord_core::Result<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self.transfers.items.iter_mut().find(|t| t.id == id) else { return };
+        t.state = match result {
+            Ok(true) => TransferState::Done,
+            Ok(false) => TransferState::Cancelled,
+            Err(e) => TransferState::Failed(e.to_string()),
+        };
+        let (serial, dir, name) = (t.serial.clone(), t.dir.clone(), t.name());
+        if let TransferState::Failed(e) = &t.state {
+            let message = format!("Could not copy {name} to the phone: {e}");
+            self.error(window, cx, message);
+        }
+        let mine = || self.transfers.items.iter().filter(|t| t.serial == serial);
+        let done = mine().filter(|t| t.state == TransferState::Done).count();
+        if done > 0 && !mine().any(Transfer::is_active) {
+            let label = self.device_label(&serial);
+            self.success(window, cx, format!("Copied {done} item(s) to {label}"));
+        }
+        if self.files.get(&serial).is_some_and(|v| v.dir == dir) {
+            self.open_phone_folder(&serial, dir, window, cx);
+        }
+        self.pump_transfers(window, cx);
+    }
+
+    fn cancel_transfer(&mut self, id: u64) {
+        let Some(t) = self.transfers.items.iter_mut().find(|t| t.id == id) else { return };
+        match t.state {
+            TransferState::Queued => t.state = TransferState::Cancelled,
+            // The copy stops at its next check; `on_push_done` records it.
+            TransferState::Running => t.progress.cancel.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    /// Redraws the queue while copies run (their progress lives in atomics, not events).
+    fn tick_transfers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.transfers.ticking, true) {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let running = this.update(cx, |app, cx| {
+                    cx.notify();
+                    app.transfers.ticking = app.transfers.items.iter().any(|t| t.state == TransferState::Running);
+                    app.transfers.ticking
+                });
+                if !running.unwrap_or(false) {
+                    break;
                 }
-                failed
-            },
-            move |app, failed, window, cx| {
-                match failed.last() {
-                    None => app.success(window, cx, format!("Copied {count} item(s) to {dir}")),
-                    Some(e) => app.error(window, cx, format!("{} of {count} failed. Last error: {e}", failed.len())),
-                }
-                app.open_phone_folder(&serial, dir, window, cx);
-            },
-        );
+            }
+        })
+        .detach();
     }
 
     fn pick_into_folder(&mut self, serial: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,12 +365,83 @@ impl DroidApp {
             .gap_3()
             .child(self.render_files_toolbar(&serial, &view.dir, view.loading, cx))
             .child(hint(&p, "Drop files from the PC on this window to copy them into this folder."))
+            .children(self.render_transfers(&serial, cx))
             .children(status.map(|s| hint(&p, s)))
             .when(view.entries.len() > MAX_ROWS, |el| {
                 el.child(hint(&p, format!("Showing the first {MAX_ROWS} of {} entries.", view.entries.len())))
             })
             .child(div().id("files-list").flex_1().min_h_0().overflow_y_scroll().child(list))
             .into_any_element()
+    }
+
+    /// The copy queue of one device, with progress and Cancel; nothing when it is empty.
+    fn render_transfers(&self, serial: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mine: Vec<&Transfer> = self.transfers.items.iter().filter(|t| t.serial == serial).collect();
+        if mine.is_empty() {
+            return None;
+        }
+        let p = theme::palette(cx);
+        let active = mine.iter().any(|t| t.is_active());
+        let clear_serial = serial.to_string();
+        let mut list = v_flex().gap_1().max_h(px(180.0)).overflow_hidden();
+        for t in mine.into_iter().rev() {
+            let id = t.id;
+            let status: AnyElement = match &t.state {
+                TransferState::Running => {
+                    let total = t.progress.total.load(Ordering::Relaxed);
+                    let sent = t.progress.sent.load(Ordering::Relaxed).min(total);
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .child(Progress::new(("transfer", id)).value(f32::from(t.progress.percent()))),
+                        )
+                        .child(format!("{} of {}", files::human_size(sent), files::human_size(total)))
+                        .into_any_element()
+                }
+                TransferState::Queued => "Waiting".into_any_element(),
+                TransferState::Done => "Copied".into_any_element(),
+                TransferState::Cancelled => "Cancelled".into_any_element(),
+                TransferState::Failed(e) => {
+                    div().text_color(theme::rose()).truncate().child(e.clone()).into_any_element()
+                }
+            };
+            list = list.child(
+                h_flex()
+                    .gap_3()
+                    .text_xs()
+                    .child(div().flex_1().min_w_0().truncate().child(format!("{} → {}", t.name(), t.dir)))
+                    .child(div().flex_none().max_w(px(320.0)).text_color(p.text_dim).child(status))
+                    .when(t.is_active(), |el| {
+                        el.child(Button::new(("transfer-cancel", id)).xsmall().ghost().label("Cancel").on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.cancel_transfer(id);
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            );
+        }
+        let header =
+            h_flex().gap_2().child(div().flex_1().text_sm().child("Copies to the phone")).when(!active, |el| {
+                el.child(Button::new("transfers-clear").xsmall().ghost().label("Clear").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.transfers.items.retain(|t| t.serial != clear_serial);
+                        cx.notify();
+                    },
+                )))
+            });
+        Some(
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded(px(8.0))
+                .bg(alpha(p.text, 0.04))
+                .child(header)
+                .child(list)
+                .into_any_element(),
+        )
     }
 
     fn render_files_toolbar(
