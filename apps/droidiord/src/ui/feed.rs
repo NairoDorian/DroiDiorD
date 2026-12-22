@@ -47,6 +47,8 @@ pub struct PhoneFeed {
     pub watching: bool,
     /// A pushed change waits for its re-read; later pushes join it.
     pub change_queued: bool,
+    /// Shared files are being taken from the phone; `Some(true)`: another share came meanwhile.
+    pub taking_shared: Option<bool>,
 }
 
 impl DroidApp {
@@ -113,6 +115,48 @@ impl DroidApp {
                 app.logs.push_with_level("companion", &format!("{serial}: no live updates: {e}"), Level::Warn);
             }
         });
+    }
+
+    /// "Send to PC" on the phone: files go to the PC's Downloads folder, text onto the clipboard.
+    pub fn on_phone_shared(&mut self, serial: String, window: &mut Window, cx: &mut Context<Self>) {
+        let feed = self.phone_feed.entry(serial.clone()).or_default();
+        if let Some(again) = &mut feed.taking_shared {
+            *again = true;
+            return;
+        }
+        feed.taking_shared = Some(false);
+        let target = serial.clone();
+        let into = droidiord_core::paths::downloads_dir();
+        self.run(
+            window,
+            cx,
+            async move { companion::take_shared(&target, &into).await },
+            move |app, result, window, cx| {
+                let again = app.phone_feed.get_mut(&serial).and_then(|f| f.taking_shared.take()).unwrap_or(false);
+                let label = app.device_label(&serial);
+                match result {
+                    Ok(shared) => {
+                        if let Some(text) = shared.text {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                            app.success(window, cx, format!("Text from {label} is on the clipboard"));
+                        }
+                        match shared.files.as_slice() {
+                            [] => {}
+                            [one] => app.success(window, cx, format!("Received {} from {label}", one.display())),
+                            many => app.success(
+                                window,
+                                cx,
+                                format!("Received {} files from {label} in Downloads", many.len()),
+                            ),
+                        }
+                    }
+                    Err(e) => app.error(window, cx, format!("Could not take what {label} shared: {e}")),
+                }
+                if again {
+                    app.on_phone_shared(serial, window, cx);
+                }
+            },
+        );
     }
 
     /// The companion pushed a change: re-read once the burst is over.

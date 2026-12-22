@@ -10,11 +10,14 @@ use crate::error::{Error, Result};
 use crate::files::sh_quote;
 use crate::notifications::PhoneNotification;
 use crate::{Core, CoreEvent};
+use std::path::{Path, PathBuf};
 
 const APK: &[u8] = include_bytes!("../assets/companion.apk");
 /// The APK's version code. Bump it with every change to `android/companion`; older installs are replaced.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const PACKAGE: &str = "deskhelper.companion";
+/// Where the companion's "Send to PC" leaves files (`Share.java`); the adb shell may read and delete there.
+const SHARED: &str = "/sdcard/Android/data/deskhelper.companion/files/shared/";
 /// The companion's abstract socket (`Listener.SOCKET`).
 const SOCKET: &str = "localabstract:deskhelper.companion";
 const LISTENER: &str = "deskhelper.companion/deskhelper.companion.Listener";
@@ -126,12 +129,54 @@ pub async fn watch(core: Core, serial: String) -> Result<()> {
     // The forward is only needed to connect; the connection outlives it.
     let _ = adb_checked(&serial, &["forward", "--remove", &format!("tcp:{port}")]).await;
     let mut lines = tokio::io::BufReader::new(stream?).lines();
+    // Anything shared while no PC listened is waiting.
+    core.emit(CoreEvent::PhoneShared { serial: serial.clone() });
     while let Some(line) = lines.next_line().await? {
-        if line == "changed" {
-            core.emit(CoreEvent::PhoneChanged { serial: serial.clone() });
+        match line.as_str() {
+            "changed" => core.emit(CoreEvent::PhoneChanged { serial: serial.clone() }),
+            "shared" => core.emit(CoreEvent::PhoneShared { serial: serial.clone() }),
+            _ => {}
         }
     }
     Ok(())
+}
+
+/// What "Send to PC" on the phone handed over.
+#[derive(Debug, Default)]
+pub struct Shared {
+    /// Files now on the PC.
+    pub files: Vec<PathBuf>,
+    /// Shared text (a link, a note); the newest when there were several.
+    pub text: Option<String>,
+}
+
+/// Moves everything "Send to PC" left on the phone (the companion's `Share` activity) into `local_dir`,
+/// never overwriting, and reads shared text. Each item is deleted on the phone once the PC has it.
+pub async fn take_shared(serial: &str, local_dir: &Path) -> Result<Shared> {
+    let list = run_shell(serial, &format!("find {SHARED} -type f ! -name '*.part' 2>/dev/null; true")).await?;
+    let mut shared = Shared::default();
+    for path in shared_paths(&list) {
+        if path.ends_with("/.text") {
+            shared.text = Some(run_shell(serial, &format!("cat {}", sh_quote(path))).await?);
+        } else {
+            shared.files.push(crate::files::pull(serial, path, local_dir).await?);
+        }
+        run_shell(serial, &format!("rm {}", sh_quote(path))).await?;
+    }
+    // Emptied share folders; a fresh one may still be about to get its files.
+    let _ = run_shell(serial, &format!("find {SHARED} -mindepth 1 -type d -empty -mmin +1 -delete; true")).await;
+    Ok(shared)
+}
+
+/// The finished files in a `find` listing of [`SHARED`], oldest share first (folders are named by time).
+fn shared_paths(list: &str) -> Vec<&str> {
+    let mut paths: Vec<&str> = list
+        .lines()
+        .map(str::trim)
+        .filter(|p| p.starts_with(SHARED) && !p.ends_with(".part") && !p.contains("/../"))
+        .collect();
+    paths.sort_unstable();
+    paths
 }
 
 pub async fn dismiss(serial: &str, key: &str) -> Result<()> {
@@ -179,6 +224,16 @@ mod tests {
     #[test]
     fn embeds_an_apk() {
         assert!(APK.starts_with(b"PK"), "assets/companion.apk is not a zip; run `cargo xtask companion`");
+    }
+
+    #[test]
+    fn takes_finished_shares_oldest_first() {
+        let list = format!(
+            "{SHARED}1766400000200/photo.jpg\r\n{SHARED}1766400000100/.text\n{SHARED}1766400000300/big.mp4.part\n\
+             find: {SHARED}x: Permission denied\n/sdcard/elsewhere/a\n{SHARED}1/../../../secret\n"
+        );
+        let want = [format!("{SHARED}1766400000100/.text"), format!("{SHARED}1766400000200/photo.jpg")];
+        assert_eq!(shared_paths(&list), want);
     }
 
     #[test]

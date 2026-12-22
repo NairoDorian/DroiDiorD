@@ -592,6 +592,7 @@ impl DroidApp {
             }
             CoreEvent::Hotkey(key) => self.on_hotkey(key, window, cx),
             CoreEvent::PhoneChanged { serial } => self.on_phone_changed(serial, window, cx),
+            CoreEvent::PhoneShared { serial } => self.on_phone_shared(serial, window, cx),
         }
     }
 

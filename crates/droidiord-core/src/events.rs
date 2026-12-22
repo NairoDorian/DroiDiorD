@@ -25,4 +25,6 @@ pub enum CoreEvent {
     Hotkey(crate::hotkeys::Hotkey),
     /// The phone's notifications changed (pushed by the companion app, see [`crate::companion::watch`]).
     PhoneChanged { serial: String },
+    /// "Send to PC" on the phone left something to take (see [`crate::companion::take_shared`]).
+    PhoneShared { serial: String },
 }

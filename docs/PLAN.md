@@ -357,3 +357,21 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - Checked on the Android 15 emulator with a temporary test: a 300 MB file showed progress from 0 to 95 %, a
   folder with a subfolder arrived whole, and a copy cancelled after 1.5 s left no file behind. Not checked:
   the panel on screen (drag and drop cannot be scripted here).
+
+## Progress 2026-12-22 (companion version 3: Send to PC)
+- The companion has a "Send to PC" entry in the phone's share sheet (activity `Share`, SEND and
+  SEND_MULTIPLE, any type). It copies what is shared into
+  `Android/data/deskhelper.companion/files/shared/<time>/`. Each file is written as `.part`, then renamed.
+  It then writes the line `shared` on the socket. Shared text becomes the file `.text`. A file name without
+  an extension gets one from its MIME type. The phone shows a toast: sent, saved for later, or the error.
+- `companion::take_shared` pulls every finished file into `Downloads/<app name>` on the PC, never
+  overwriting. It reads `.text` and deletes each item on the phone once the PC has it. Share folders that
+  are empty and older than a minute are removed. The app puts shared text on the PC clipboard and shows a
+  toast. `watch` also takes what waited while no PC listened, right after it connects.
+- The adb shell belongs to `ext_data_rw`, so it can read and delete in the companion's
+  `Android/data` folder on Android 15 (checked on the emulator).
+- Checked on the Android 15 emulator. The installed version 2 updated itself to 3. A shared link arrived
+  on the PC clipboard. A shared image arrived in Downloads with its extension, and the phone copy was
+  deleted. After the companion was reinstalled, the next poll reconnected the socket.
+  Not checked: sharing from a real app's share sheet, and several files at once. `am start` from the shell
+  cannot grant another app's MediaStore URIs, so the tests used `android.resource://` URIs.

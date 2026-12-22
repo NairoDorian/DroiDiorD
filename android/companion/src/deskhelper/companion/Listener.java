@@ -26,7 +26,6 @@ public final class Listener extends NotificationListenerService {
 
     static final String SOCKET = "deskhelper.companion";
     private static final int SHELL_UID = 2000;
-    private static final byte[] CHANGED = "changed\n".getBytes(StandardCharsets.US_ASCII);
 
     private static final List<LocalSocket> clients = new CopyOnWriteArrayList<>();
     private static final ExecutorService writer = Executors.newSingleThreadExecutor();
@@ -79,16 +78,24 @@ public final class Listener extends NotificationListenerService {
         acceptor.start();
     }
 
-    /** Sends {@code changed} to every PC that listens, dropping the ones that went away. */
     private static void tell() {
+        announce("changed");
+    }
+
+    /**
+     * Sends {@code line} to every PC that listens, dropping the ones that went away. Returns whether
+     * any PC was connected. Lines: {@code changed} (notifications), {@code shared} (see {@link Share}).
+     */
+    static boolean announce(String line) {
         if (clients.isEmpty()) {
-            return;
+            return false;
         }
+        byte[] bytes = (line + "\n").getBytes(StandardCharsets.US_ASCII);
         writer.execute(() -> {
             for (LocalSocket client : clients) {
                 try {
                     OutputStream out = client.getOutputStream();
-                    out.write(CHANGED);
+                    out.write(bytes);
                     out.flush();
                 } catch (IOException e) {
                     clients.remove(client);
@@ -100,5 +107,6 @@ public final class Listener extends NotificationListenerService {
                 }
             }
         });
+        return true;
     }
 }
