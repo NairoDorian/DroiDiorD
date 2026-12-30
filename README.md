@@ -232,9 +232,9 @@ Use **Settings › Diagnostics › Copy MCP config** to copy ready-to-paste `mcp
 
 ### Audio / Mic Tab & Windows Virtual Microphone (SAR)
 
-Turn any connected Android phone into a real, custom-named **Windows microphone** for Discord, OBS, Zoom, or Teams using the official WHCP-signed [Synchronous Audio Router](https://github.com/eiz/SynchronousAudioRouter/releases) driver (`v0.14.0+`, Secure Boot compatible, MIT Rust kernel driver — no GPL code vendored, no forced installs). Features:
+Turn any connected Android phone into a real, custom-named **Windows microphone** for Discord, OBS, Zoom, or Teams using the pinned, WHCP-signed [Synchronous Audio Router](https://github.com/eiz/SynchronousAudioRouter/releases/tag/v0.14.0) driver (`v0.14.0`, Secure Boot compatible, MIT Rust kernel driver — no GPL code vendored, no forced installs). Features:
 
-- **One-click SAR auto-download & auto-update:** Checks GitHub Releases automatically, verifies `SHA256SUMS.txt` (fail closed), detects the installed version, and runs the official signed MSI (`REQUIREADMINUSER=Any`).
+- **Bundled pinned SAR driver (`v0.14.0`):** Windows x64 releases pack the SHA-256-verified official signed MSI at `drivers/SynchronousAudioRouter-0.14.0.433-x64.msi` for offline one-click installation (`REQUIREADMINUSER=Any`). End users never get separate SAR update nags — maintainers track upstream releases via `cargo xtask deps` and `.github/workflows/deps-check.yml` and bump the bundled version with app releases.
 - **Custom-named & live-renamable virtual mic:** Create, stop, or live-rename the Windows recording endpoint (up to 63 UTF-16 characters), choose `48 kHz` / `44.1 kHz` and Stereo/Mono; active streams seamlessly re-route to the updated endpoint.
 - **Live VU meter & lock-free mic DSP:** 16-segment peak/RMS signal meter, `Phone Audio In` / `Windows App Listening` activity LEDs, soft-limited **mic boost (`50–200%`)**, and **noise gate** (80 ms smooth hold).
 - **Full `Micpy` workflow:** 4 latency presets (`10ms RAW`, `25ms Game`, `50ms Bal`, `120ms Hi-Fi`), all 11 `scrcpy --audio-source` modes, `raw`/`opus`/`aac`/`flac` codecs, bitrate and buffer tuning, `--no-window` / `--require-audio` / `--stay-awake` / `--turn-screen-off` / `--audio-dup` / `--power-off-on-close`, and codec-matched `--record` capture.

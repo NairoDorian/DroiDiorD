@@ -6,8 +6,10 @@ use crate::app::DroidApp;
 use crate::theme::{self, alpha};
 use crate::ui::widgets::{card, chip, hint, picker, row, section_heading, select_opt, select_with_icon, status_dot};
 use droidiord_core::mic::routing::{AudioFlow, list_audio_devices, open_windows_volume_mixer};
-use droidiord_core::mic::sar::{MAX_VIRTUAL_MIC_NAME_LEN, SAR_RELEASE_URL, sanitize_endpoint_name, sar_available};
-use droidiord_core::mic::sar_installer::{check_sar_update, detect_installed_sar_version, download_and_install_sar};
+use droidiord_core::mic::sar::{MAX_VIRTUAL_MIC_NAME_LEN, sanitize_endpoint_name};
+use droidiord_core::mic::sar_installer::{
+    PINNED_SAR_RELEASE_URL, PINNED_SAR_VERSION, install_pinned_sar, local_sar_status,
+};
 use droidiord_core::mic::{
     AUDIO_CODECS, AUDIO_SOURCES, MIC_PRESETS, create_virtual_mic_with_options, preview_mic_command_line,
     rename_virtual_mic_with_options, route_running_output, set_sar_dsp, set_volume, start_stream, stop_stream,
@@ -35,6 +37,7 @@ const GATE_PRESETS: &[(u32, &str)] = &[(0, "Off"), (15, "Low"), (35, "Med"), (55
 struct AudioEnvSnapshot {
     sar_ready: bool,
     sar_version: Option<String>,
+    sar_bundled_present: bool,
     render: Vec<String>,
     capture: Vec<String>,
 }
@@ -52,11 +55,15 @@ impl DroidApp {
             window,
             cx,
             async move {
-                core.spawn_blocking(move || AudioEnvSnapshot {
-                    sar_ready: sar_available(),
-                    sar_version: detect_installed_sar_version(),
-                    render: list_audio_devices(AudioFlow::Render, show_all),
-                    capture: list_audio_devices(AudioFlow::Capture, show_all),
+                core.spawn_blocking(move || {
+                    let sar = local_sar_status();
+                    AudioEnvSnapshot {
+                        sar_ready: sar.installed,
+                        sar_version: sar.installed_version,
+                        sar_bundled_present: sar.bundled_msi_present,
+                        render: list_audio_devices(AudioFlow::Render, show_all),
+                        capture: list_audio_devices(AudioFlow::Capture, show_all),
+                    }
                 })
                 .await
             },
@@ -64,6 +71,7 @@ impl DroidApp {
                 Ok(snap) => {
                     app.sar_available = Some(snap.sar_ready);
                     app.sar_version = snap.sar_version;
+                    app.sar_bundled_present = snap.sar_bundled_present;
                     app.audio_render_devices = snap.render;
                     app.audio_capture_devices = snap.capture;
                 }
@@ -72,40 +80,29 @@ impl DroidApp {
         );
     }
 
-    pub(crate) fn check_sar_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy("sar-check") {
-            return;
-        }
-        self.run_busy("sar-check", window, cx, check_sar_update(), |app, result, _, _| match result {
-            Ok(update) => {
-                app.sar_available = Some(update.installed);
-                app.sar_version = update.installed_version.clone();
-                app.sar_update = Some(update);
-            }
-            Err(e) => app.note(&format!("SAR update check: {e}")),
-        });
-    }
-
-    pub(crate) fn install_or_update_sar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn install_sar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_busy("sar-install") {
             return;
         }
         let core = self.core.clone();
-        self.sar_download = Some(("contacting GitHub".into(), 1));
+        self.sar_install = Some((
+            if self.sar_bundled_present { "verifying bundled driver" } else { "preparing driver" }.into(),
+            if self.sar_bundled_present { 10 } else { 1 },
+        ));
         self.run_busy(
             "sar-install",
             window,
             cx,
-            async move { download_and_install_sar(&core).await },
+            async move { install_pinned_sar(&core).await },
             |app, result, window, cx| {
-                app.sar_download = None;
+                app.sar_install = None;
                 match result {
-                    Ok(update) => {
+                    Ok(status) => {
                         let installed_ver =
-                            update.installed_version.clone().unwrap_or_else(|| update.latest_version.clone());
-                        app.sar_available = Some(update.installed);
-                        app.sar_version = update.installed_version.clone();
-                        app.sar_update = Some(update);
+                            status.installed_version.clone().unwrap_or_else(|| status.bundled_version.clone());
+                        app.sar_available = Some(status.installed);
+                        app.sar_version = status.installed_version.clone();
+                        app.sar_bundled_present = status.bundled_msi_present;
                         app.success(window, cx, format!("Synchronous Audio Router v{installed_ver} is ready."));
                         app.refresh_audio_environment(window, cx);
                     }
@@ -529,41 +526,30 @@ impl DroidApp {
         let draft_len = self.mic_config.virtual_mic_name.trim().encode_utf16().count();
         let checking = self.is_busy("audio-env");
 
-        let status_badge = match (self.sar_available, self.sar_version.as_deref(), self.sar_update.as_ref()) {
-            (Some(true), Some(v), Some(u)) if u.update_available => {
-                chip(theme::amber(), format!("SAR v{v} → v{}", u.latest_version))
-            }
-            (Some(true), Some(v), _) => chip(theme::emerald(), format!("SAR v{v} Ready")),
-            (Some(true), None, _) => chip(theme::emerald(), "SAR Driver Ready"),
-            (Some(false), _, Some(u)) => chip(theme::amber(), format!("Not installed · latest v{}", u.latest_version)),
-            (Some(false), _, None) => chip(theme::amber(), "SAR Driver Not Installed"),
-            (None, _, _) => chip(p.text_dim, "Checking driver…"),
+        let status_badge = match (self.sar_available, self.sar_version.as_deref()) {
+            (Some(true), Some(v)) => chip(theme::emerald(), format!("SAR v{v} Ready")),
+            (Some(true), None) => chip(theme::emerald(), "SAR Driver Ready"),
+            (Some(false), _) => chip(theme::amber(), "SAR Not Installed"),
+            (None, _) => chip(p.text_dim, "Checking driver…"),
         };
 
         let needs_install = self.sar_available == Some(false);
-        let has_sar_update = self.sar_update.as_ref().is_some_and(|u| u.update_available);
-        let install_btn_label = match self.sar_update.as_ref() {
-            Some(u) if needs_install => format!("Download & Install SAR v{}", u.latest_version),
-            Some(u) if u.update_available => format!("Update SAR to v{}", u.latest_version),
-            _ if needs_install => "Download & Install SAR".to_string(),
-            _ => "Update SAR".to_string(),
-        };
-        let release_url =
-            self.sar_update.as_ref().map(|u| u.release_url.clone()).unwrap_or_else(|| SAR_RELEASE_URL.to_string());
+        let install_btn_label = format!("Install SAR v{PINNED_SAR_VERSION}");
+        let release_url = PINNED_SAR_RELEASE_URL.to_string();
 
-        let installer_banner = (needs_install || has_sar_update || self.sar_download.is_some()).then(|| {
-            let msg = if needs_install {
-                "Auto-downloads official WHCP-signed Synchronous Audio Router (Windows 10 2004+ / 11, Secure Boot compatible, SHA-256 verified). Or pick a virtual cable like VB-Cable in Output Device below."
+        let installer_banner = (needs_install || self.sar_install.is_some()).then(|| {
+            let msg = if self.sar_bundled_present {
+                "Installs the bundled, WHCP-signed Synchronous Audio Router driver offline (Windows 10 2004+ / 11, Secure Boot compatible, SHA-256 verified). Or pick a virtual cable like VB-Cable in Output Device below."
             } else {
-                "A newer official WHCP-signed Synchronous Audio Router release is available with stability and compatibility fixes."
+                "Installs the pinned, WHCP-signed Synchronous Audio Router driver (Windows 10 2004+ / 11, Secure Boot compatible, SHA-256 verified). Or pick a virtual cable like VB-Cable in Output Device below."
             };
             v_flex()
                 .gap_2()
                 .p_2p5()
                 .rounded(px(8.0))
-                .bg(alpha(if needs_install { theme::amber() } else { theme::sky() }, 0.1))
+                .bg(alpha(theme::amber(), 0.1))
                 .border_1()
-                .border_color(alpha(if needs_install { theme::amber() } else { theme::sky() }, 0.35))
+                .border_color(alpha(theme::amber(), 0.35))
                 .child(
                     h_flex()
                         .gap_2()
@@ -574,11 +560,7 @@ impl DroidApp {
                                 .gap_2()
                                 .flex_1()
                                 .min_w_0()
-                                .child(
-                                    Icon::new(if needs_install { IconName::TriangleAlert } else { IconName::Download })
-                                        .small()
-                                        .text_color(if needs_install { theme::amber() } else { theme::sky() }),
-                                )
+                                .child(Icon::new(IconName::TriangleAlert).small().text_color(theme::amber()))
                                 .child(hint(&p, msg)),
                         )
                         .child(
@@ -592,7 +574,7 @@ impl DroidApp {
                                         .label(install_btn_label)
                                         .loading(self.is_busy("sar-install"))
                                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                            this.install_or_update_sar(window, cx);
+                                            this.install_sar(window, cx);
                                         })),
                                 )
                                 .child(
@@ -600,7 +582,7 @@ impl DroidApp {
                                         .xsmall()
                                         .outline()
                                         .icon(IconName::ExternalLink)
-                                        .label("Releases")
+                                        .label("Release notes")
                                         .on_click(move |_, _, cx| cx.open_url(&release_url)),
                                 )
                                 .child(
@@ -608,16 +590,15 @@ impl DroidApp {
                                         .xsmall()
                                         .ghost()
                                         .icon(IconName::RefreshCw)
-                                        .label("Check")
-                                        .loading(checking || self.is_busy("sar-check"))
+                                        .label("Recheck")
+                                        .loading(checking)
                                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                             this.refresh_audio_environment(window, cx);
-                                            this.check_sar_update(window, cx);
                                         })),
                                 ),
                         ),
                 )
-                .when_some(self.sar_download.clone(), |el, (stage, percent)| {
+                .when_some(self.sar_install.clone(), |el, (stage, percent)| {
                     el.child(
                         v_flex()
                             .gap_1()

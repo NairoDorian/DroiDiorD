@@ -139,7 +139,7 @@ impl DroidApp {
                 .child(chip(theme::sky(), format!("scrcpy: {stage} {percent}%")))
                 .child(div().w(px(110.0)).child(Progress::new("tools-progress").value(f32::from(*percent))))
                 .into_any_element()
-        } else if let Some((stage, percent)) = &self.sar_download {
+        } else if let Some((stage, percent)) = &self.sar_install {
             h_flex()
                 .gap_2()
                 .child(chip(theme::purple(), format!("SAR: {stage} {percent}%")))

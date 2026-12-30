@@ -1,34 +1,60 @@
-//! Auto-download, SHA-256 verification, version detection, and MSI installation
-//! for the official WHCP-signed Synchronous Audio Router (`SAR`) Windows driver.
+//! Pinned Synchronous Audio Router (`SAR`) Windows driver installer & maintainer check.
 //!
-//! Zero GPL code is bundled: downloads strictly from upstream GitHub Releases
-//! (`eiz/SynchronousAudioRouter`), fails closed if `SHA256SUMS.txt` is missing or
-//! mismatched, stops any active `SarBridge` before upgrading, and invokes the
-//! standard `msiexec.exe` installer (normal Windows UAC prompt).
+//! One WHCP-signed MIT Rust kernel driver release (`v0.14.0`, Secure Boot compatible)
+//! is pinned and packed beside Windows release builds at
+//! `drivers/SynchronousAudioRouter-0.14.0.433-x64.msi`. End users never get separate
+//! SAR update checks: the app installs the bundled copy (offline, SHA-256 verified)
+//! and falls back to downloading the exact pinned MSI if running from a dev build
+//! without `drivers/`. Maintainers track newer upstream releases via
+//! `cargo xtask deps` and `.github/workflows/deps-check.yml`.
 
 use crate::binaries::{expected_sha256, http, is_newer_version, sha256_hex};
 use crate::error::{Error, Result};
-use crate::mic::sar::{SAR_RELEASE_URL, sar_available};
+use crate::mic::sar::sar_available;
 use crate::{Core, CoreEvent};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const SAR_GH_LATEST: &str = "https://api.github.com/repos/eiz/SynchronousAudioRouter/releases/latest";
 /// Refuse unexpectedly large MSI downloads: SAR v0.14.0 x64 is ~2.6 MB.
 const MAX_SAR_MSI_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Single pinned SAR driver release bundled with this build.
+pub const PINNED_SAR_VERSION: &str = "0.14.0";
+pub const PINNED_SAR_TAG: &str = "v0.14.0";
+pub const PINNED_SAR_MSI_NAME: &str = "SynchronousAudioRouter-0.14.0.433-x64.msi";
+pub const PINNED_SAR_SHA256: &str = "cc3a22c972927ce7c0773118d79ef2e0369b700d12607aebc77959c552255de6";
+pub const PINNED_SAR_MSI_URL: &str =
+    "https://github.com/eiz/SynchronousAudioRouter/releases/download/v0.14.0/SynchronousAudioRouter-0.14.0.433-x64.msi";
+pub const PINNED_SAR_RELEASE_URL: &str = "https://github.com/eiz/SynchronousAudioRouter/releases/tag/v0.14.0";
+/// Folder name beside the executable where release builds pack the pinned MSI.
+pub const BUNDLED_SAR_DIR_NAME: &str = "drivers";
+/// Archive-relative path inside Windows release zips and `target/release/`.
+pub const BUNDLED_SAR_REL_PATH: &str = "drivers/SynchronousAudioRouter-0.14.0.433-x64.msi";
+
+/// Local, offline SAR status shown to end users (no network calls).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SarUpdate {
+pub struct SarInstallStatus {
     pub installed: bool,
     pub installed_version: Option<String>,
+    pub bundled_version: String,
+    pub bundled_msi_present: bool,
+    pub release_url: String,
+}
+
+/// Maintainer-only view of the latest upstream GitHub release (`cargo xtask deps`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamSarRelease {
+    pub pinned_version: String,
     pub latest_version: String,
+    pub tag_name: String,
     pub update_available: bool,
     pub asset_name: Option<String>,
     pub download_url: Option<String>,
+    pub sha256: Option<String>,
     pub release_url: String,
-    /// `true` for v0.14.0+ (WHCP-signed, Secure Boot compatible, MIT Rust kernel driver).
-    pub whcp_signed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +99,19 @@ pub fn pick_sar_asset(assets: &[SarReleaseAsset]) -> Option<&SarReleaseAsset> {
             .find(|a| a.name.to_ascii_lowercase().contains("x64"))
             .or_else(|| (msis.len() == 1).then_some(msis[0]))
     }
+}
+
+/// Locates the bundled pinned SAR MSI inside an executable folder, if present.
+pub fn bundled_sar_msi_in(exe_dir: &Path) -> Option<PathBuf> {
+    let path = exe_dir.join(BUNDLED_SAR_DIR_NAME).join(PINNED_SAR_MSI_NAME);
+    path.is_file().then_some(path)
+}
+
+/// Locates the bundled pinned SAR MSI beside the currently running executable.
+pub fn bundled_sar_msi_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    bundled_sar_msi_in(dir)
 }
 
 #[cfg(windows)]
@@ -214,51 +253,100 @@ mod reg_imp {
 
 pub use reg_imp::detect_installed_sar_version;
 
-async fn fetch_latest() -> Result<GhRelease> {
-    http()?
-        .get(SAR_GH_LATEST)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| Error::Other(format!("SAR GitHub request: {e}")))?
-        .json::<GhRelease>()
-        .await
-        .map_err(|e| Error::Other(format!("SAR GitHub reply: {e}")))
+/// Inspects local SAR driver installation and bundled MSI availability (zero network).
+pub fn local_sar_status() -> SarInstallStatus {
+    SarInstallStatus {
+        installed: sar_available(),
+        installed_version: detect_installed_sar_version(),
+        bundled_version: PINNED_SAR_VERSION.to_string(),
+        bundled_msi_present: bundled_sar_msi_path().is_some(),
+        release_url: PINNED_SAR_RELEASE_URL.to_string(),
+    }
 }
 
-/// Checks installed SAR driver status and compares against the latest upstream GitHub release.
-pub async fn check_sar_update() -> Result<SarUpdate> {
-    let release = fetch_latest().await?;
-    let latest_version = release.tag_name.trim_start_matches('v').to_string();
-    let (installed, installed_version) =
-        tokio::task::spawn_blocking(|| (sar_available(), detect_installed_sar_version()))
-            .await
-            .map_err(|e| Error::Other(format!("SAR probe task failed: {e}")))?;
-    let assets: Vec<SarReleaseAsset> = release.assets.iter().map(SarReleaseAsset::from).collect();
-    let asset = pick_sar_asset(&assets);
-    let update_available = !installed || is_newer_version(installed_version.as_deref(), &latest_version);
-    let whcp_signed = crate::system::parse_version(&latest_version).is_some_and(|v| v >= (0, 14, 0));
-    let release_url = if release.html_url.is_empty() { SAR_RELEASE_URL.to_string() } else { release.html_url };
-    Ok(SarUpdate {
-        installed,
-        installed_version,
-        latest_version,
-        update_available,
-        asset_name: asset.map(|a| a.name.clone()),
-        download_url: asset.map(|a| a.browser_download_url.clone()),
-        release_url,
-        whcp_signed,
-    })
-}
-
-fn verify_cached_msi(path: &PathBuf, expected_hash: &str) -> bool {
+fn verify_file_sha256(path: &Path, expected_hash: &str) -> bool {
     std::fs::read(path).ok().is_some_and(|bytes| sha256_hex(&bytes) == expected_hash)
 }
 
-/// Downloads the latest official WHCP-signed SAR `.msi`, verifies `SHA256SUMS.txt`
-/// (fail closed), stops any active `SarBridge`, and launches `msiexec.exe` with the
-/// standard Windows UAC prompt (`REQUIREADMINUSER=Any`).
-pub async fn download_and_install_sar(core: &Core) -> Result<SarUpdate> {
+/// Ensures the pinned SAR `.msi` exists inside `dest_dir` and matches [`PINNED_SAR_SHA256`].
+/// Reuses a valid file already in `dest_dir` or the per-user SAR download cache before
+/// falling back to downloading from [`PINNED_SAR_MSI_URL`].
+pub async fn ensure_pinned_sar_msi(dest_dir: &Path, on_progress: impl Fn(&str, u8)) -> Result<PathBuf> {
+    std::fs::create_dir_all(dest_dir)?;
+    let dest = dest_dir.join(PINNED_SAR_MSI_NAME);
+    let dest_check = dest.clone();
+    if tokio::task::spawn_blocking(move || dest_check.is_file() && verify_file_sha256(&dest_check, PINNED_SAR_SHA256))
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(dest);
+    }
+
+    let cached = crate::paths::sar_downloads_dir().join(PINNED_SAR_MSI_NAME);
+    if cached != dest {
+        let cached_check = cached.clone();
+        let cached_ok = tokio::task::spawn_blocking(move || {
+            cached_check.is_file() && verify_file_sha256(&cached_check, PINNED_SAR_SHA256)
+        })
+        .await
+        .unwrap_or(false);
+        if cached_ok {
+            let src = cached.clone();
+            let dst = dest.clone();
+            tokio::task::spawn_blocking(move || std::fs::copy(&src, &dst))
+                .await
+                .map_err(|e| Error::Other(format!("SAR cache copy failed: {e}")))??;
+            return Ok(dest);
+        }
+    }
+
+    on_progress("downloading pinned driver", 8);
+    let client = http()?;
+    let mut response = client
+        .get(PINNED_SAR_MSI_URL)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| Error::Other(format!("SAR download: {e}")))?;
+    let total = match response.content_length() {
+        Some(len) if len > MAX_SAR_MSI_BYTES => {
+            return Err(Error::Other(format!("{PINNED_SAR_MSI_NAME} is unexpectedly large ({len} bytes)")));
+        }
+        Some(len) => len.max(1),
+        None => 2_617_344,
+    };
+    let mut bytes = Vec::with_capacity((total as usize).min(4 * 1024 * 1024));
+    let mut last_percent = 0u8;
+    while let Some(chunk) = response.chunk().await.map_err(|e| Error::Other(format!("SAR download: {e}")))? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > MAX_SAR_MSI_BYTES {
+            return Err(Error::other("SAR download exceeded the size limit"));
+        }
+        let percent = (8 + (bytes.len() as u64 * 72 / total)).min(80) as u8;
+        if percent != last_percent {
+            last_percent = percent;
+            on_progress("downloading pinned driver", percent);
+        }
+    }
+
+    on_progress("verifying", 84);
+    let actual = sha256_hex(&bytes);
+    if actual != PINNED_SAR_SHA256 {
+        return Err(Error::Other(format!(
+            "{PINNED_SAR_MSI_NAME} failed SHA-256 verification (expected {PINNED_SAR_SHA256}, got {actual}); nothing was installed"
+        )));
+    }
+
+    let part = dest.with_extension("msi.part");
+    std::fs::write(&part, &bytes)?;
+    std::fs::rename(&part, &dest)?;
+    Ok(dest)
+}
+
+/// Installs the pinned WHCP-signed SAR `.msi`. Uses the bundled copy beside the executable
+/// when present (fully offline, SHA-256 verified); falls back to downloading the exact
+/// pinned release into the per-user cache for dev builds without `drivers/`.
+pub async fn install_pinned_sar(core: &Core) -> Result<SarInstallStatus> {
     #[cfg(not(windows))]
     {
         let _ = core;
@@ -267,93 +355,26 @@ pub async fn download_and_install_sar(core: &Core) -> Result<SarUpdate> {
     #[cfg(windows)]
     {
         let emit = |stage: &str, percent: u8| {
-            core.emit(CoreEvent::SarDownload { stage: stage.to_string(), percent });
+            core.emit(CoreEvent::SarInstall { stage: stage.to_string(), percent });
         };
 
-        emit("contacting GitHub", 2);
-        let release = fetch_latest().await?;
-        let assets: Vec<SarReleaseAsset> = release.assets.iter().map(SarReleaseAsset::from).collect();
-        let asset = pick_sar_asset(&assets)
-            .ok_or_else(|| Error::other("No matching Windows MSI installer found in the latest SAR release."))?;
-        if asset.size > MAX_SAR_MSI_BYTES {
-            return Err(Error::Other(format!("{} is unexpectedly large ({} bytes)", asset.name, asset.size)));
-        }
-
-        let client = http()?;
-        let expected = match release
-            .assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt") || a.name.eq_ignore_ascii_case("SHA256SUMS"))
-        {
-            Some(sums) => {
-                let text = client
-                    .get(&sums.browser_download_url)
-                    .send()
-                    .await
-                    .and_then(reqwest::Response::error_for_status)
-                    .map_err(|e| Error::Other(format!("SAR checksum list: {e}")))?
-                    .text()
-                    .await
-                    .map_err(|e| Error::Other(format!("SAR checksum list: {e}")))?;
-                expected_sha256(&text, &asset.name).ok_or_else(|| {
-                    Error::Other(format!("SHA256SUMS.txt does not list {}; nothing was installed", asset.name))
-                })?
-            }
-            None => return Err(Error::other("SAR release has no SHA256SUMS.txt; nothing was installed")),
-        };
-
-        let dest_dir = crate::paths::sar_downloads_dir();
-        let msi_path = dest_dir.join(&asset.name);
-        let expected_c = expected.clone();
-        let msi_c = msi_path.clone();
-        let cached = tokio::task::spawn_blocking(move || msi_c.is_file() && verify_cached_msi(&msi_c, &expected_c))
-            .await
-            .unwrap_or(false);
-
-        if !cached {
-            emit("downloading", 8);
-            let mut response = client
-                .get(&asset.browser_download_url)
-                .send()
+        let msi_path = if let Some(bundled) = bundled_sar_msi_path() {
+            emit("verifying bundled driver", 25);
+            let check_path = bundled.clone();
+            let valid = tokio::task::spawn_blocking(move || verify_file_sha256(&check_path, PINNED_SAR_SHA256))
                 .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|e| Error::Other(format!("SAR download: {e}")))?;
-            let total = match response.content_length() {
-                Some(len) if len > MAX_SAR_MSI_BYTES => {
-                    return Err(Error::Other(format!("{} is unexpectedly large ({len} bytes)", asset.name)));
-                }
-                Some(len) => len.max(1),
-                None => asset.size.max(1),
-            };
-            let mut bytes = Vec::with_capacity((total as usize).min(4 * 1024 * 1024));
-            let mut last_percent = 0u8;
-            while let Some(chunk) = response.chunk().await.map_err(|e| Error::Other(format!("SAR download: {e}")))? {
-                bytes.extend_from_slice(&chunk);
-                if bytes.len() as u64 > MAX_SAR_MSI_BYTES {
-                    return Err(Error::other("SAR download exceeded the size limit"));
-                }
-                let percent = (8 + (bytes.len() as u64 * 72 / total)).min(80) as u8;
-                if percent != last_percent {
-                    last_percent = percent;
-                    emit("downloading", percent);
-                }
-            }
-
-            emit("verifying", 84);
-            let actual = sha256_hex(&bytes);
-            if actual != expected {
+                .unwrap_or(false);
+            if !valid {
                 return Err(Error::Other(format!(
-                    "{} failed SHA-256 verification (expected {expected}, got {actual}); nothing was installed",
-                    asset.name
+                    "Bundled {PINNED_SAR_MSI_NAME} failed SHA-256 verification; nothing was installed"
                 )));
             }
+            bundled
+        } else {
+            ensure_pinned_sar_msi(&crate::paths::sar_downloads_dir(), emit).await?
+        };
 
-            let part = msi_path.with_extension("msi.part");
-            std::fs::write(&part, &bytes)?;
-            std::fs::rename(&part, &msi_path)?;
-        }
-
-        // Release any active SAR control handle so upgrades never contend with an open driver handle.
+        // Release any active SAR control handle so reinstall/upgrade never contends with an open handle.
         emit("closing active virtual mic", 88);
         let core_stop = core.clone();
         let _ = core.spawn_blocking(move || crate::mic::stop_virtual_mic(&core_stop)).await;
@@ -371,25 +392,14 @@ pub async fn download_and_install_sar(core: &Core) -> Result<SarUpdate> {
         match status.code() {
             Some(0) | Some(3010) => {
                 emit("ready", 100);
-                let latest_version = release.tag_name.trim_start_matches('v').to_string();
-                let (installed, installed_version) =
-                    tokio::task::spawn_blocking(|| (sar_available(), detect_installed_sar_version()))
-                        .await
-                        .unwrap_or((false, None));
-                let update_available = !installed || is_newer_version(installed_version.as_deref(), &latest_version);
-                let whcp_signed = crate::system::parse_version(&latest_version).is_some_and(|v| v >= (0, 14, 0));
-                let release_url =
-                    if release.html_url.is_empty() { SAR_RELEASE_URL.to_string() } else { release.html_url };
-                Ok(SarUpdate {
-                    installed,
-                    installed_version,
-                    latest_version,
-                    update_available,
-                    asset_name: Some(asset.name.clone()),
-                    download_url: Some(asset.browser_download_url.clone()),
-                    release_url,
-                    whcp_signed,
-                })
+                let local = tokio::task::spawn_blocking(local_sar_status).await.unwrap_or_else(|_| SarInstallStatus {
+                    installed: false,
+                    installed_version: None,
+                    bundled_version: PINNED_SAR_VERSION.to_string(),
+                    bundled_msi_present: bundled_sar_msi_path().is_some(),
+                    release_url: PINNED_SAR_RELEASE_URL.to_string(),
+                });
+                Ok(local)
             }
             Some(1602) => Err(Error::other("SAR installation was cancelled.")),
             other => Err(Error::other(format!("SAR installer exited with code {other:?}"))),
@@ -397,9 +407,82 @@ pub async fn download_and_install_sar(core: &Core) -> Result<SarUpdate> {
     }
 }
 
+async fn fetch_latest_release() -> Result<GhRelease> {
+    http()?
+        .get(SAR_GH_LATEST)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| Error::Other(format!("SAR GitHub request: {e}")))?
+        .json::<GhRelease>()
+        .await
+        .map_err(|e| Error::Other(format!("SAR GitHub reply: {e}")))
+}
+
+/// Maintainer-only upstream check (`cargo xtask deps`): compares [`PINNED_SAR_VERSION`]
+/// against the latest GitHub release of `eiz/SynchronousAudioRouter`. Never called from
+/// the end-user UI.
+pub async fn check_upstream_sar_release() -> Result<UpstreamSarRelease> {
+    let release = fetch_latest_release().await?;
+    let latest_version = release.tag_name.trim_start_matches('v').to_string();
+    let assets: Vec<SarReleaseAsset> = release.assets.iter().map(SarReleaseAsset::from).collect();
+    let asset = pick_sar_asset(&assets);
+    let sha256 = match (
+        asset,
+        release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt") || a.name.eq_ignore_ascii_case("SHA256SUMS")),
+    ) {
+        (Some(msi), Some(sums)) => {
+            if let Ok(client) = http()
+                && let Ok(resp) = client.get(&sums.browser_download_url).send().await
+                && let Ok(resp) = resp.error_for_status()
+                && let Ok(text) = resp.text().await
+            {
+                expected_sha256(&text, &msi.name)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let update_available = is_newer_version(Some(PINNED_SAR_VERSION), &latest_version);
+    let release_url = if release.html_url.is_empty() { PINNED_SAR_RELEASE_URL.to_string() } else { release.html_url };
+    Ok(UpstreamSarRelease {
+        pinned_version: PINNED_SAR_VERSION.to_string(),
+        latest_version,
+        tag_name: release.tag_name,
+        update_available,
+        asset_name: asset.map(|a| a.name.clone()),
+        download_url: asset.map(|a| a.browser_download_url.clone()),
+        sha256,
+        release_url,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_sar_sha256_is_valid_lowercase_hex() {
+        assert_eq!(PINNED_SAR_SHA256.len(), 64);
+        assert!(PINNED_SAR_SHA256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(BUNDLED_SAR_REL_PATH, format!("{BUNDLED_SAR_DIR_NAME}/{PINNED_SAR_MSI_NAME}"));
+    }
+
+    #[test]
+    fn finds_bundled_sar_msi_next_to_exe() {
+        let dir = std::env::temp_dir().join(format!("{}-sar-bundle-test-{}", brand::SLUG, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(BUNDLED_SAR_DIR_NAME)).unwrap();
+        assert!(bundled_sar_msi_in(&dir).is_none());
+        let msi = dir.join(BUNDLED_SAR_REL_PATH);
+        std::fs::write(&msi, b"msi-placeholder").unwrap();
+        assert_eq!(bundled_sar_msi_in(&dir), Some(msi));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn picks_matching_sar_msi_asset() {
@@ -437,7 +520,9 @@ mod tests {
     }
 
     #[test]
-    fn registry_version_probe_never_panics() {
-        let _ = detect_installed_sar_version();
+    fn local_sar_status_never_panics() {
+        let status = local_sar_status();
+        assert_eq!(status.bundled_version, PINNED_SAR_VERSION);
+        assert_eq!(status.release_url, PINNED_SAR_RELEASE_URL);
     }
 }

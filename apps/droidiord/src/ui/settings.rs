@@ -388,7 +388,7 @@ impl DroidApp {
                     .justify_between()
                     .gap_2()
                     .flex_wrap()
-                    .child(section_heading(&p, IconName::Wrench, "scrcpy, adb & SAR"))
+                    .child(section_heading(&p, IconName::Wrench, "scrcpy & adb"))
                     .children(update_badge),
             )
             .child(tool("scrcpy", &self.scrcpy_info))
@@ -424,8 +424,6 @@ impl DroidApp {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.refresh_tools(window, cx);
                                 this.check_tools_update(false, window, cx);
-                                #[cfg(windows)]
-                                this.check_sar_update(window, cx);
                             })),
                     )
                     .child(
@@ -502,24 +500,20 @@ impl DroidApp {
 
     fn render_tools_sar_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
-        let badge = match (self.sar_available, self.sar_version.as_deref(), self.sar_update.as_ref()) {
-            (Some(true), Some(v), Some(u)) if u.update_available => {
-                chip(theme::amber(), format!("v{v} → v{}", u.latest_version))
-            }
-            (Some(true), Some(v), _) => chip(theme::emerald(), format!("v{v} ready")),
-            (Some(true), None, _) => chip(theme::emerald(), "installed"),
-            (Some(false), _, Some(u)) => chip(theme::amber(), format!("not installed (latest v{})", u.latest_version)),
-            (Some(false), _, None) => chip(theme::amber(), "not installed"),
-            (None, _, _) => chip(p.text_dim, "checking…"),
+        let pinned = droidiord_core::mic::sar_installer::PINNED_SAR_VERSION;
+        let badge = match (self.sar_available, self.sar_version.as_deref()) {
+            (Some(true), Some(v)) => chip(theme::emerald(), format!("v{v} ready")),
+            (Some(true), None) => chip(theme::emerald(), "installed"),
+            (Some(false), _) => chip(theme::amber(), "not installed"),
+            (None, _) => chip(p.text_dim, "checking…"),
         };
         let needs_install = self.sar_available == Some(false);
-        let has_update = self.sar_update.as_ref().is_some_and(|u| u.update_available);
-        let action_label = match self.sar_update.as_ref() {
-            Some(u) if needs_install => format!("Install SAR v{}", u.latest_version),
-            Some(u) if u.update_available => format!("Update SAR v{}", u.latest_version),
-            Some(u) => format!("Reinstall SAR v{}", u.latest_version),
-            None if needs_install => "Install SAR driver".to_string(),
-            None => "Install / update SAR".to_string(),
+        let action_label = if needs_install && self.sar_bundled_present {
+            format!("Install bundled SAR v{pinned}")
+        } else if needs_install {
+            format!("Install SAR v{pinned}")
+        } else {
+            format!("Reinstall SAR v{pinned}")
         };
         v_flex()
             .gap_1p5()
@@ -527,7 +521,7 @@ impl DroidApp {
             .border_t_1()
             .border_color(p.border)
             .child(row(&p, "Synchronous Audio Router (virtual mic)", badge))
-            .when_some(self.sar_download.clone(), |el, (stage, percent)| {
+            .when_some(self.sar_install.clone(), |el, (stage, percent)| {
                 el.child(
                     v_flex()
                         .gap_1()
@@ -536,37 +530,25 @@ impl DroidApp {
                 )
             })
             .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("settings-sar-install")
-                            .small()
-                            .icon(IconName::Download)
-                            .label(action_label)
-                            .loading(self.is_busy("sar-install"))
-                            .when(needs_install || has_update, |b| b.primary())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                #[cfg(windows)]
-                                this.install_or_update_sar(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("settings-sar-check")
-                            .small()
-                            .ghost()
-                            .icon(IconName::RefreshCw)
-                            .label("Check")
-                            .loading(self.is_busy("sar-check"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                #[cfg(windows)]
-                                this.check_sar_update(window, cx);
-                            })),
-                    ),
+                h_flex().gap_2().flex_wrap().child(
+                    Button::new("settings-sar-install")
+                        .small()
+                        .icon(IconName::Download)
+                        .label(action_label)
+                        .loading(self.is_busy("sar-install"))
+                        .when(needs_install, |b| b.primary())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            #[cfg(windows)]
+                            this.install_sar(window, cx);
+                        })),
+                ),
             )
             .child(hint(
                 &p,
-                "Official WHCP-signed Windows 10 2004+ / 11 driver (SHA-256 verified, Secure Boot compatible).",
+                format!(
+                    "Bundled pinned WHCP-signed driver (Windows 10 2004+ / 11, Secure Boot compatible). Updated alongside {} releases — no separate updates needed.",
+                    brand::NAME
+                ),
             ))
             .into_any_element()
     }

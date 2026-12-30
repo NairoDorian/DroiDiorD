@@ -662,8 +662,7 @@ async fn run_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value> {
             let show_all = args.get("show_all_devices").and_then(Value::as_bool).unwrap_or(false);
             let store = crate::store::Store::open_default()?;
             let saved_config: crate::mic::MicConfig = store.setting_or("mic_config", Default::default());
-            let sar_available = crate::mic::sar::sar_available();
-            let sar_installed_version = crate::mic::sar_installer::detect_installed_sar_version();
+            let sar = crate::mic::sar_installer::local_sar_status();
             let (scrcpy_path, scrcpy_source) = match crate::scrcpy::resolve_binary_with_source("scrcpy", None) {
                 Some((p, src)) => (Some(p.display().to_string()), Some(src.label())),
                 None => (None, None),
@@ -673,9 +672,11 @@ async fn run_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value> {
             let capture_devices =
                 crate::mic::routing::list_audio_devices(crate::mic::routing::AudioFlow::Capture, show_all);
             Ok(text_result(json!({
-                "sarAvailable": sar_available,
-                "sarInstalledVersion": sar_installed_version,
-                "sarReleaseUrl": crate::mic::sar::SAR_RELEASE_URL,
+                "sarAvailable": sar.installed,
+                "sarInstalledVersion": sar.installed_version,
+                "sarBundledVersion": sar.bundled_version,
+                "sarBundledMsiPresent": sar.bundled_msi_present,
+                "sarReleaseUrl": sar.release_url,
                 "scrcpyPath": scrcpy_path,
                 "scrcpySource": scrcpy_source,
                 "renderDevices": render_devices,

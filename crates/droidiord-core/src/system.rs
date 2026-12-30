@@ -265,10 +265,14 @@ pub async fn run_doctor(devices: &[crate::adb::Device]) -> Vec<DoctorCheck> {
             };
             checks.push(doctor_check(DoctorLevel::Ok, title, None));
         } else {
+            let hint = format!(
+                "Install bundled SAR v{} from the Audio / Mic tab or Settings.",
+                crate::mic::sar_installer::PINNED_SAR_VERSION
+            );
             checks.push(doctor_check(
                 DoctorLevel::Warn,
                 "Synchronous Audio Router (SAR) driver not installed (optional for Windows virtual mic)",
-                Some("Auto-install from Audio / Mic tab or Settings -> scrcpy, adb & SAR."),
+                Some(&hint),
             ));
         }
     }

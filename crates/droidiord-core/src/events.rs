@@ -21,8 +21,8 @@ pub enum CoreEvent {
     Pairing(PairingEvent),
     /// Progress of the scrcpy installer: stage name and percent.
     BinaryDownload { stage: String, percent: u8 },
-    /// Progress of the SAR virtual microphone driver installer: stage name and percent.
-    SarDownload { stage: String, percent: u8 },
+    /// Progress of the bundled SAR virtual microphone driver installer: stage name and percent.
+    SarInstall { stage: String, percent: u8 },
     /// A system-wide shortcut was pressed (see [`crate::hotkeys`]).
     Hotkey(crate::hotkeys::Hotkey),
     /// The phone's notifications changed (pushed by the companion app, see [`crate::companion::watch`]).

@@ -704,3 +704,18 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   `crates/droidiord-core/src/ocr.rs` for `windows-strings 0.101.0`, and updated `[profile.dev.package]`
   specs in `Cargo.toml` from `gpui-pre*` to official `gpui*` crates.
 - **Managed tools**: upgraded local `scrcpy` to **`5.2`** (SHA-256 verified against `SHA256SUMS.txt`).
+
+## Progress 2026-12-30 (Pinned Bundled SAR v0.14.0 & Maintainer-Only Upstream Check)
+- **Single pinned & bundled SAR driver** (`crates/droidiord-core/src/mic/sar_installer.rs`,
+  `crates/droidiord-update/src/install.rs`, `xtask/src/main.rs`): pinned `v0.14.0`
+  (`SynchronousAudioRouter-0.14.0.433-x64.msi`, SHA-256 verified) and packed it at
+  `drivers/SynchronousAudioRouter-0.14.0.433-x64.msi` in Windows x64 releases and `cargo xtask install-dev`.
+  `install_from` copies and rotates `drivers/*.msi` in `.previous/drivers/`.
+- **Offline install & zero user-facing SAR update checks** (`events.rs`, `app.rs`, `ui/audio.rs`,
+  `ui/settings.rs`, `ui/mod.rs`, `ui/palette.rs`, `mcp.rs`, `system.rs`): renamed `SarDownload` →
+  `SarInstall`, replaced `SarUpdate`/`check_sar_update()` with offline `SarInstallStatus`/`local_sar_status()`,
+  and kept user-facing update checks focused exclusively on `scrcpy` (+ custom path picker). Dev builds
+  without `drivers/` download the exact pinned MSI into the per-user cache.
+- **Maintainer-only tracking**: added `cargo xtask deps [--strict]` (also called advisory from
+  `cargo xtask bump`) and weekly `.github/workflows/deps-check.yml` so maintainers spot new SAR releases
+  without interrupting end users.

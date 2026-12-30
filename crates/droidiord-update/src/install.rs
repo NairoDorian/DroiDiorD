@@ -56,6 +56,17 @@ fn payload(source_dir: &Path) -> Vec<PathBuf> {
             files.push(PathBuf::from(extra));
         }
     }
+    let drivers_dir = source_dir.join("drivers");
+    if let Ok(entries) = std::fs::read_dir(&drivers_dir) {
+        let mut drivers: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("msi")))
+            .filter_map(|p| p.file_name().map(|name| PathBuf::from("drivers").join(name)))
+            .collect();
+        drivers.sort();
+        files.extend(drivers);
+    }
     files
 }
 
@@ -65,15 +76,7 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     if cfg!(windows) { a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()) } else { a == b }
 }
 
-/// Copy the running build into `install`, register it, and return the
-/// installed executable. Installing over an existing copy keeps the replaced
-/// files in `.previous/`.
-pub fn install_from(source_exe: &Path, install: &Path, facts: &BuildFacts) -> Result<PathBuf> {
-    let source_dir = source_exe.parent().ok_or_else(|| Error::Other("the executable has no folder".into()))?;
-    std::fs::create_dir_all(install)?;
-    if same_folder(source_dir, install) {
-        return Err(Error::Other(format!("{} already runs from its install folder", brand::NAME)));
-    }
+fn copy_payload(source_exe: &Path, source_dir: &Path, install: &Path) -> std::io::Result<()> {
     let previous = install.join(crate::apply::PREVIOUS_DIR);
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut added: Vec<PathBuf> = Vec::new();
@@ -86,8 +89,10 @@ pub fn install_from(source_exe: &Path, install: &Path, facts: &BuildFacts) -> Re
             };
             let to = install.join(&relative);
             if to.exists() {
-                std::fs::create_dir_all(&previous)?;
                 let mut aside = previous.join(&relative);
+                if let Some(parent) = aside.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
                 if std::fs::remove_file(&aside).is_err() && aside.exists() {
                     aside =
                         install.join(format!("{}.{}", crate::apply::PREVIOUS_DIR, std::process::id())).join(&relative);
@@ -99,6 +104,9 @@ pub fn install_from(source_exe: &Path, install: &Path, facts: &BuildFacts) -> Re
                 moved.push((aside, to.clone()));
             } else {
                 added.push(to.clone());
+            }
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
             }
             std::fs::copy(&from, &to)?;
         }
@@ -112,8 +120,21 @@ pub fn install_from(source_exe: &Path, install: &Path, facts: &BuildFacts) -> Re
             let _ = std::fs::remove_file(&to);
             let _ = std::fs::rename(aside, to);
         }
-        return Err(e.into());
+        return Err(e);
     }
+    Ok(())
+}
+
+/// Copy the running build into `install`, register it, and return the
+/// installed executable. Installing over an existing copy keeps the replaced
+/// files in `.previous/`.
+pub fn install_from(source_exe: &Path, install: &Path, facts: &BuildFacts) -> Result<PathBuf> {
+    let source_dir = source_exe.parent().ok_or_else(|| Error::Other("the executable has no folder".into()))?;
+    std::fs::create_dir_all(install)?;
+    if same_folder(source_dir, install) {
+        return Err(Error::Other(format!("{} already runs from its install folder", brand::NAME)));
+    }
+    copy_payload(source_exe, source_dir, install)?;
     let record = InstallRecord {
         version: facts.version.clone(),
         lane: facts.lane.clone(),
@@ -301,5 +322,33 @@ mod tests {
         assert!(is_installed(&exe));
         assert_eq!(read_record(&dir), Some(record));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_payload_bundles_and_rotates_driver_msi() {
+        let root = std::env::temp_dir().join(format!("{}-driver-payload-{}", brand::SLUG, std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("drivers")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let exe_src = src.join(brand::exe_file());
+        std::fs::write(&exe_src, b"exe-v1").unwrap();
+        std::fs::write(src.join("drivers").join("sample.msi"), b"msi-v1").unwrap();
+        std::fs::write(src.join("drivers").join("ignore.txt"), b"nope").unwrap();
+
+        copy_payload(&exe_src, &src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("drivers").join("sample.msi")).unwrap(), b"msi-v1");
+        assert!(!dst.join("drivers").join("ignore.txt").exists());
+
+        std::fs::write(&exe_src, b"exe-v2").unwrap();
+        std::fs::write(src.join("drivers").join("sample.msi"), b"msi-v2").unwrap();
+        copy_payload(&exe_src, &src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("drivers").join("sample.msi")).unwrap(), b"msi-v2");
+        assert_eq!(
+            std::fs::read(dst.join(crate::apply::PREVIOUS_DIR).join("drivers").join("sample.msi")).unwrap(),
+            b"msi-v1"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

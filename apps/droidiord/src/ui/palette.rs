@@ -138,13 +138,11 @@ impl DroidApp {
             Some(Pick::OpenVolumeMixer) => self.open_volume_mixer(window, cx),
             Some(Pick::CheckToolUpdates) => {
                 self.check_tools_update(false, window, cx);
-                #[cfg(windows)]
-                self.check_sar_update(window, cx);
             }
             Some(Pick::InstallScrcpy) => self.install_tools(window, cx),
             Some(Pick::InstallSar) => {
                 #[cfg(windows)]
-                self.install_or_update_sar(window, cx);
+                self.install_sar(window, cx);
             }
         }
         cx.notify();
@@ -227,8 +225,7 @@ impl DroidApp {
                 Pick::OpenVolumeMixer,
             ),
             (
-                row("Check for scrcpy & SAR updates", IconName::RefreshCw)
-                    .keywords(["update", "tools", "driver", "scrcpy", "sar"]),
+                row("Check for scrcpy updates", IconName::RefreshCw).keywords(["update", "tools", "scrcpy"]),
                 Pick::CheckToolUpdates,
             ),
             (
@@ -237,12 +234,14 @@ impl DroidApp {
                 Pick::InstallScrcpy,
             ),
             (
-                row("Download & install / update SAR driver", IconName::Download).keywords([
-                    "sar",
-                    "virtual mic",
-                    "driver",
-                    "audio",
-                ]),
+                row(
+                    &format!(
+                        "Install bundled SAR virtual mic driver (v{})",
+                        droidiord_core::mic::sar_installer::PINNED_SAR_VERSION
+                    ),
+                    IconName::Download,
+                )
+                .keywords(["sar", "virtual mic", "driver", "audio"]),
                 Pick::InstallSar,
             ),
             (

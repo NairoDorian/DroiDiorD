@@ -1,0 +1,87 @@
+# Weekly maintainer-only dependency check for pinned SAR driver & upstream scrcpy.
+# End users only check/update scrcpy; SAR is pinned and packed with Windows releases.
+name: deps-check
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      fail_on_outdated:
+        description: Fail the job if a newer upstream SAR release exists
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check pinned SAR and latest scrcpy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAIL_ON_OUTDATED: ${{ inputs.fail_on_outdated || 'true' }}
+        run: |
+          set -euo pipefail
+          pinned_sar="$(sed -n 's/^pub const PINNED_SAR_VERSION: &str = "\([^"]*\)";/\1/p' crates/droidiord-core/src/mic/sar_installer.rs | head -n1)"
+          if [ -z "$pinned_sar" ]; then
+            echo "::error::Could not parse PINNED_SAR_VERSION"
+            exit 1
+          fi
+
+          sar_json="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/eiz/SynchronousAudioRouter/releases/latest)"
+          sar_tag="$(printf '%s' "$sar_json" | jq -r '.tag_name')"
+          sar_latest="${sar_tag#v}"
+          sar_url="$(printf '%s' "$sar_json" | jq -r '.html_url')"
+          sar_msi_name="$(printf '%s' "$sar_json" | jq -r '[.assets[] | select(.name | ascii_downcase | endswith(".msi") and contains("x64"))][0].name // empty')"
+          sar_msi_url="$(printf '%s' "$sar_json" | jq -r '[.assets[] | select(.name | ascii_downcase | endswith(".msi") and contains("x64"))][0].browser_download_url // empty')"
+          sar_sums_url="$(printf '%s' "$sar_json" | jq -r '[.assets[] | select(.name | ascii_downcase == "sha256sums.txt" or ascii_downcase == "sha256sums")][0].browser_download_url // empty')"
+          sar_sha=""
+          if [ -n "$sar_msi_name" ] && [ -n "$sar_sums_url" ]; then
+            sar_sha="$(curl -fsSL "$sar_sums_url" | awk -v f="$sar_msi_name" '{sub(/^\*/, "", $2); if ($2 == f) print tolower($1)}' | head -n1 || true)"
+          fi
+
+          scrcpy_json="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/Genymobile/scrcpy/releases/latest)"
+          scrcpy_tag="$(printf '%s' "$scrcpy_json" | jq -r '.tag_name')"
+          scrcpy_url="$(printf '%s' "$scrcpy_json" | jq -r '.html_url')"
+
+          sar_outdated="false"
+          if [ "$sar_latest" != "$pinned_sar" ]; then
+            newest="$(printf '%s\n%s\n' "$pinned_sar" "$sar_latest" | sort -V | tail -n1)"
+            if [ "$newest" = "$sar_latest" ]; then
+              sar_outdated="true"
+            fi
+          fi
+
+          {
+            echo "## Upstream Dependency Check"
+            echo ""
+            echo "| Dependency | Pinned / Policy | Latest upstream | Status |"
+            echo "|---|---|---|---|"
+            if [ "$sar_outdated" = "true" ]; then
+              echo "| Synchronous Audio Router (SAR) | \`v${pinned_sar}\` (bundled) | [\`${sar_tag}\`](${sar_url}) | Update available |"
+            else
+              echo "| Synchronous Audio Router (SAR) | \`v${pinned_sar}\` (bundled) | [\`${sar_tag}\`](${sar_url}) | Up to date |"
+            fi
+            echo "| scrcpy | User-managed auto-update | [\`${scrcpy_tag}\`](${scrcpy_url}) | Info |"
+            if [ "$sar_outdated" = "true" ]; then
+              echo ""
+              echo "New SAR MSI: \`${sar_msi_name}\`"
+              echo "- URL: ${sar_msi_url}"
+              echo "- SHA-256: \`${sar_sha}\`"
+              echo "- Update \`PINNED_SAR_*\` in \`crates/droidiord-core/src/mic/sar_installer.rs\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          cat "$GITHUB_STEP_SUMMARY"
+          if [ "$sar_outdated" = "true" ]; then
+            if [ "$FAIL_ON_OUTDATED" = "true" ]; then
+              echo "::error::Newer upstream SAR release ${sar_tag} found (pinned v${pinned_sar})"
+              exit 1
+            else
+              echo "::warning::Newer upstream SAR release ${sar_tag} found (pinned v${pinned_sar})"
+            fi
+          fi

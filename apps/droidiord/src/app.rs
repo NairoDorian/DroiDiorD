@@ -336,8 +336,8 @@ pub struct DroidApp {
     pub mic_serial: Option<String>,
     pub sar_available: Option<bool>,
     pub sar_version: Option<String>,
-    pub sar_update: Option<droidiord_core::mic::sar_installer::SarUpdate>,
-    pub sar_download: Option<(String, u8)>,
+    pub sar_bundled_present: bool,
+    pub sar_install: Option<(String, u8)>,
     pub sar_telemetry: droidiord_core::mic::sar::SarTelemetry,
     pub virtual_mic: droidiord_core::mic::sar::VirtualMicStatus,
     pub audio_render_devices: Vec<String>,
@@ -714,8 +714,8 @@ impl DroidApp {
             mic_serial: None,
             sar_available: None,
             sar_version: None,
-            sar_update: None,
-            sar_download: None,
+            sar_bundled_present: false,
+            sar_install: None,
             sar_telemetry: Default::default(),
             virtual_mic: Default::default(),
             audio_render_devices: Vec::new(),
@@ -867,8 +867,6 @@ impl DroidApp {
         app.find_local_targets(window, cx);
         if app.update_settings.check_on_start {
             app.check_tools_update(true, window, cx);
-            #[cfg(windows)]
-            app.check_sar_update(window, cx);
         }
         crate::updates::on_start(&mut app, just_updated, window, cx);
         app
@@ -1007,11 +1005,11 @@ impl DroidApp {
                     self.download = Some((stage, percent));
                 }
             }
-            CoreEvent::SarDownload { stage, percent } => {
+            CoreEvent::SarInstall { stage, percent } => {
                 if stage == "ready" {
-                    self.sar_download = None;
+                    self.sar_install = None;
                 } else {
-                    self.sar_download = Some((stage, percent));
+                    self.sar_install = Some((stage, percent));
                 }
             }
             CoreEvent::Hotkey(key) => self.on_hotkey(key, window, cx),
@@ -1302,13 +1300,26 @@ impl DroidApp {
     }
 
     pub fn refresh_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.core.clone();
         self.run(
             window,
             cx,
-            async { tokio::join!(droidiord_core::system::check_scrcpy(), droidiord_core::system::check_adb()) },
-            |app, (scrcpy_info, adb_info), _, _| {
+            async move {
+                let (scrcpy_info, adb_info, sar_status) = tokio::join!(
+                    droidiord_core::system::check_scrcpy(),
+                    droidiord_core::system::check_adb(),
+                    async move { core.spawn_blocking(droidiord_core::mic::sar_installer::local_sar_status).await.ok() },
+                );
+                (scrcpy_info, adb_info, sar_status)
+            },
+            |app, (scrcpy_info, adb_info, sar_status), _, _| {
                 app.scrcpy_info = Some(scrcpy_info);
                 app.adb_info = Some(adb_info);
+                if let Some(sar) = sar_status {
+                    app.sar_available = Some(sar.installed);
+                    app.sar_version = sar.installed_version;
+                    app.sar_bundled_present = sar.bundled_msi_present;
+                }
             },
         );
     }

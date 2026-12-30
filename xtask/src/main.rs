@@ -8,6 +8,7 @@
 //! cargo xtask release-sign FILE --lane L --commit C --time T
 //! cargo xtask install-dev           release build installed for this user (local lane)
 //! cargo xtask repos [--dry-run]     fetch + fast-forward ../repos (the reference projects)
+//! cargo xtask deps [--strict]       maintainer check: pinned SAR & local scrcpy vs upstream
 //! cargo xtask bump                  cargo update to the newest compatible versions
 //! cargo xtask helper                rebuild the phone helper jar (needs a JDK and the Android SDK)
 //! cargo xtask companion             rebuild the optional companion APK (same needs; JAVA_HOME for keytool)
@@ -72,6 +73,7 @@ fn main() -> Result<()> {
         Some("release-sign") => release_sign(rest),
         Some("install-dev") => install_dev(),
         Some("repos") => repos(rest.iter().any(|a| a == "--dry-run")),
+        Some("deps") => deps(rest.iter().any(|a| a == "--strict")),
         Some("bump") => bump(),
         Some("helper") => helper(),
         Some("companion") => companion(),
@@ -312,6 +314,17 @@ fn block_on<T: Send + 'static>(handle: tokio::task::JoinHandle<T>) -> Result<T> 
     Ok(runtime.block_on(handle)?)
 }
 
+fn run_async<F: std::future::Future>(fut: F) -> Result<F::Output> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    Ok(runtime.block_on(fut))
+}
+
+fn stage_pinned_sar_msi() -> Result<PathBuf> {
+    let cache_dir = root().join("target").join("sar-cache");
+    run_async(droidiord_core::mic::sar_installer::ensure_pinned_sar_msi(&cache_dir, |_, _| {}))?
+        .map_err(|e| anyhow!("{e}"))
+}
+
 /// Fewer passing tests than this means tests were lost (filtered, cfg'd out,
 /// a module unlinked). Raise it as tests are added; never lower it silently.
 const MIN_TESTS: usize = 110;
@@ -433,6 +446,13 @@ fn release(args: &[String]) -> Result<()> {
                 zip.start_file(extra, options)?;
                 zip.write_all(&std::fs::read(path)?)?;
             }
+        }
+        if target.contains("x86_64") && target.contains("windows") {
+            let msi = stage_pinned_sar_msi()?;
+            let rel = droidiord_core::mic::sar_installer::BUNDLED_SAR_REL_PATH;
+            zip.start_file(rel, options)?;
+            zip.write_all(&std::fs::read(&msi)?)?;
+            println!("packed {rel} (SHA-256 verified)");
         }
         zip.finish()?;
     }
@@ -596,7 +616,17 @@ fn release_sign(args: &[String]) -> Result<()> {
 /// Release build, installed for this user through the app's own installer.
 fn install_dev() -> Result<()> {
     run("cargo", &["build", "--release", "-p", "droidiord"], &[])?;
-    let exe = root().join("target").join("release").join(brand::exe_file());
+    let release_dir = root().join("target").join("release");
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        let msi = stage_pinned_sar_msi()?;
+        let dst = release_dir.join(droidiord_core::mic::sar_installer::BUNDLED_SAR_REL_PATH);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&msi, &dst)?;
+        println!("staged {}", droidiord_core::mic::sar_installer::BUNDLED_SAR_REL_PATH);
+    }
+    let exe = release_dir.join(brand::exe_file());
     let status = Command::new(&exe).arg("--install").status()?;
     if !status.success() {
         bail!("the installer failed ({status})");
@@ -644,9 +674,60 @@ fn repos(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// Maintainer check for pinned SAR driver & local scrcpy against upstream releases.
+fn deps(strict: bool) -> Result<()> {
+    let mut sar_outdated = false;
+    match run_async(droidiord_core::mic::sar_installer::check_upstream_sar_release())? {
+        Ok(sar) => {
+            if sar.update_available {
+                sar_outdated = true;
+                println!("[!!] SAR pinned v{} -> upstream {} ({})", sar.pinned_version, sar.tag_name, sar.release_url);
+                if let Some(name) = &sar.asset_name {
+                    println!("     asset: {name}");
+                }
+                if let Some(url) = &sar.download_url {
+                    println!("     url:   {url}");
+                }
+                if let Some(sha) = &sar.sha256 {
+                    println!("     sha256:{sha}");
+                }
+                println!("     update PINNED_SAR_* in crates/droidiord-core/src/mic/sar_installer.rs");
+            } else {
+                println!("[ok] SAR pinned v{} is current (upstream {})", sar.pinned_version, sar.tag_name);
+            }
+        }
+        Err(e) => {
+            eprintln!("[!!] SAR upstream check failed: {e}");
+            if strict {
+                bail!("SAR upstream check failed: {e}");
+            }
+        }
+    }
+
+    match run_async(droidiord_core::binaries::check_update())? {
+        Ok(scrcpy) => {
+            let cur = scrcpy.current.as_deref().unwrap_or("not installed");
+            if scrcpy.update_available {
+                println!("[!!] scrcpy local {cur} -> upstream v{} ({})", scrcpy.latest, scrcpy.release_url);
+            } else {
+                println!("[ok] scrcpy local {cur} is current (upstream v{})", scrcpy.latest);
+            }
+        }
+        Err(e) => eprintln!("[!!] scrcpy upstream check failed: {e}"),
+    }
+
+    if strict && sar_outdated {
+        bail!("pinned SAR version is behind upstream; bump PINNED_SAR_* and test the driver bundle");
+    }
+    Ok(())
+}
+
 /// Newest compatible versions of every dependency (project policy: always latest).
 fn bump() -> Result<()> {
     run("cargo", &["update", "--verbose"], &[])?;
+    if let Err(e) = deps(false) {
+        eprintln!("note: upstream tool check skipped: {e}");
+    }
     println!("Now run `cargo xtask gate`; raise major versions in Cargo.toml by hand when the gate is green.");
     Ok(())
 }
