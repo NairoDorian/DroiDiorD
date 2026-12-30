@@ -147,6 +147,22 @@ pub fn install_from(source_exe: &Path, install: &Path, facts: &BuildFacts) -> Re
     Ok(exe)
 }
 
+/// Refresh `install.json` and the OS Apps entry after a self-update boots successfully.
+pub fn refresh_registration(exe: &Path, facts: &BuildFacts) -> Result<()> {
+    let Some(install) = exe.parent() else {
+        return Err(Error::Other("the executable has no folder".into()));
+    };
+    let record = InstallRecord {
+        version: facts.version.clone(),
+        lane: facts.lane.clone(),
+        commit: facts.commit.clone(),
+        installed_at: chrono::Utc::now().timestamp(),
+    };
+    std::fs::write(install.join(RECORD_FILE), serde_json::to_vec_pretty(&record).unwrap_or_default())?;
+    register(exe, &record);
+    Ok(())
+}
+
 /// The per-user "Installed apps" registry key.
 #[cfg(windows)]
 fn uninstall_key() -> String {
@@ -311,7 +327,7 @@ mod tests {
 
     #[test]
     fn the_install_record_marks_an_installed_copy() {
-        let dir = std::env::temp_dir().join(format!("droidiord-install-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("{}-install-{}", brand::SLUG, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join(brand::exe_file());

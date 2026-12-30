@@ -24,7 +24,7 @@ Everything user-visible and every per-user location is derived from `crates/bran
 3. Optional, cosmetic: rename the crate folders and `droidiord-*` package names
    (`droidiord-core`, `droidiord-update`, `droidiord-mirror`) and the `use droidiord_*` paths.
    Nothing user-facing depends on them.
-4. Rename the workflows' variables and secrets (`DROIDIORD_*` in `../.github/workflows/`) to the
+4. Rename the workflows' variables and secrets (`DROIDIORD_*` in `.github/workflows/`) to the
    new prefix, and in the repository settings.
 5. `cargo xtask gate`.
 

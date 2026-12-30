@@ -53,6 +53,18 @@ pub fn on_start(app: &mut DroidApp, just_updated: bool, window: &mut Window, cx:
         }
     } else if just_updated {
         app.success(window, cx, format!("{} was updated to {}.", brand::NAME, app.build.version));
+        if app.is_installed_copy
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let facts = app.build.clone();
+            let core = app.core.clone();
+            app.run(
+                window,
+                cx,
+                async move { core.spawn_blocking(move || install::refresh_registration(&exe, &facts)).await },
+                |_, _, _, _| {},
+            );
+        }
         // Clean up staged builds once we successfully booted the new version.
         for lane in droidiord_update::LANES {
             let _ = std::fs::remove_dir_all(updates_dir().join(lane));

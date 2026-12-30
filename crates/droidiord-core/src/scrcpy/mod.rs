@@ -11,7 +11,7 @@
 //! [`crate::schema`], and extend a fixture.
 //!
 //! Design rule: only emit flags that differ from scrcpy's own defaults.
-//! Flag surface = scrcpy 5.0.1 (`scrcpy --help`).
+//! Flag surface = scrcpy 5.2 (`scrcpy --help`).
 
 pub mod parse;
 
@@ -748,14 +748,14 @@ pub fn resolve_binary_with_source(name: &str, custom_dir: Option<&str>) -> Optio
     if let Ok(self_exe) = std::env::current_exe()
         && let Some(parent) = self_exe.parent()
     {
-        let p = parent.join("scrcpy-bin").join(&exe);
+        let p = parent.join(crate::paths::BIN_DIR_NAME).join(&exe);
         if p.is_file() {
             return Some((p, BinarySource::Bundled));
         }
     }
 
     if let Ok(cwd) = std::env::current_dir() {
-        let p = cwd.join("scrcpy-bin").join(&exe);
+        let p = cwd.join(crate::paths::BIN_DIR_NAME).join(&exe);
         if p.is_file() {
             return Some((p, BinarySource::Cwd));
         }

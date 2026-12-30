@@ -74,6 +74,7 @@ impl DroidApp {
                     app.sar_bundled_present = snap.sar_bundled_present;
                     app.audio_render_devices = snap.render;
                     app.audio_capture_devices = snap.capture;
+                    app.audio_env_loaded = true;
                 }
                 Err(e) => app.note(&format!("audio refresh failed: {e}")),
             },
@@ -103,7 +104,15 @@ impl DroidApp {
                         app.sar_available = Some(status.installed);
                         app.sar_version = status.installed_version.clone();
                         app.sar_bundled_present = status.bundled_msi_present;
-                        app.success(window, cx, format!("Synchronous Audio Router v{installed_ver} is ready."));
+                        if status.installed {
+                            app.success(window, cx, format!("Synchronous Audio Router v{installed_ver} is ready."));
+                        } else {
+                            app.info(
+                                window,
+                                cx,
+                                "SAR installer finished — reboot Windows if prompted, then click Recheck.",
+                            );
+                        }
                         app.refresh_audio_environment(window, cx);
                     }
                     Err(e) => {
@@ -283,10 +292,10 @@ impl DroidApp {
                     let inner = core.clone();
                     core.spawn_blocking(move || route_running_output(&inner, &trimmed)).await
                 },
-                |app, outcome, window, cx| {
-                    if let Ok(true) = outcome {
-                        app.success(window, cx, "Updated live audio output route.");
-                    }
+                |app, outcome, window, cx| match outcome {
+                    Ok(true) => app.success(window, cx, "Updated live audio output route."),
+                    Ok(false) => app.warn(window, cx, "Could not update the live audio output route."),
+                    Err(e) => app.error(window, cx, format!("Audio route update failed: {e}")),
                 },
             );
         }
@@ -330,7 +339,7 @@ impl DroidApp {
         cx.notify();
     }
 
-    pub(super) fn render_audio(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_audio(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let hero = self.render_mic_hero(cx);
         let sar_card = self.render_virtual_mic_card(cx);
         let dsp_card = self.render_sar_dsp_meter_card(cx);
@@ -347,13 +356,14 @@ impl DroidApp {
     fn render_mic_hero(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
         let online = self.selected_device().is_some_and(|d| d.is_online());
-        let serial = self.selected.as_deref();
+        let running = self.mic_running;
+        let serial =
+            if running { self.mic_serial.as_deref().or(self.selected.as_deref()) } else { self.selected.as_deref() };
         let device_text = serial
             .map(|s| self.device_label(s))
             .unwrap_or_else(|| "No phone selected — virtual mic can still be created".into());
         let cmd = preview_mic_command_line(serial, &self.mic_config);
         let cmd_copy = cmd.clone();
-        let running = self.mic_running;
 
         let scrcpy_missing = self.scrcpy_info.as_ref().is_some_and(|i| !i.found);
         let scrcpy_update = self.tools_update.as_ref().filter(|u| u.update_available && u.downloadable).cloned();
@@ -385,9 +395,13 @@ impl DroidApp {
                                 .icon(IconName::Download)
                                 .label(if scrcpy_missing { "Install scrcpy" } else { "Update scrcpy" })
                                 .loading(self.is_busy("tools"))
-                                .on_click(
-                                    cx.listener(|this, _: &ClickEvent, window, cx| this.install_tools(window, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    if droidiord_core::scrcpy::custom_bin_dir().is_some() {
+                                        this.switch_tab(crate::app::Tab::Settings, window, cx);
+                                    } else {
+                                        this.install_tools(window, cx);
+                                    }
+                                })),
                         )
                         .child(Button::new("mic-scrcpy-path").xsmall().outline().label("Set path…").on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -502,7 +516,7 @@ impl DroidApp {
                             .flex_1()
                             .min_w_0()
                             .text_xs()
-                            .font_family("Consolas")
+                            .font_family(gpui_kit::component::ActiveTheme::theme(&**cx).mono_font_family.clone())
                             .text_color(p.text_dim)
                             .truncate()
                             .child(cmd),
@@ -790,9 +804,9 @@ impl DroidApp {
             } else {
                 theme::rose()
             };
-            let bg = if i < peak_lit {
+            let bg = if i < rms_lit {
                 color
-            } else if i < rms_lit {
+            } else if i < peak_lit {
                 alpha(color, 0.55)
             } else {
                 alpha(p.text_dim, 0.16)

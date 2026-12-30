@@ -66,7 +66,11 @@ pub fn sanitize_local_filename(raw: &str) -> String {
             .collect();
     // Collapse any Windows-style traversal remnants and trim leading/trailing spaces & trailing dots.
     cleaned = cleaned.trim_start_matches(' ').trim_end_matches([' ', '.']).to_string();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.chars().all(|c| c == '_') && raw.is_empty() {
+    if cleaned.is_empty()
+        || cleaned == "."
+        || cleaned == ".."
+        || (cleaned.chars().all(|c| c == '_') && !raw.contains('_'))
+    {
         return "phone-file".to_string();
     }
     let stem = cleaned.split('.').next().unwrap_or(&cleaned);

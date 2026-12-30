@@ -289,6 +289,14 @@ impl KeymapEngine {
                                 }
                                 st.last_pos = (tx, ty);
                                 touches.push(TouchOp { action: ACTION_MOVE, pointer_id: ptr, nx: tx, ny: ty });
+                            } else if st.active {
+                                st.active = false;
+                                touches.push(TouchOp {
+                                    action: ACTION_UP,
+                                    pointer_id: Self::pointer_for(slot),
+                                    nx: st.last_pos.0,
+                                    ny: st.last_pos.1,
+                                });
                             }
                         }
                     }
@@ -341,6 +349,10 @@ impl KeymapEngine {
                         if let Some((dx, dy)) = st.vector() {
                             let tx = (cx + dx * radius).clamp(0.0, 1.0);
                             let ty = (cy + dy * radius).clamp(0.0, 1.0);
+                            if !st.active {
+                                st.active = true;
+                                touches.push(TouchOp { action: ACTION_DOWN, pointer_id: ptr, nx: *cx, ny: *cy });
+                            }
                             st.last_pos = (tx, ty);
                             touches.push(TouchOp { action: ACTION_MOVE, pointer_id: ptr, nx: tx, ny: ty });
                         } else if st.active {
@@ -438,5 +450,21 @@ mod tests {
 
         let empty = r#"{"id":"x","name":"Empty","bindings":[]}"#;
         assert!(parse_profile_json(empty).is_err());
+    }
+
+    #[test]
+    fn opposing_stick_keys_lift_and_resume_cleanly() {
+        let mut engine = KeymapEngine::new(builtin_profiles()[0].clone());
+        let KeymapDown::Consumed { touches: down_w, .. } = engine.on_key_down("w") else { panic!("expected bound") };
+        assert!(down_w.iter().any(|t| t.action == ACTION_DOWN));
+
+        // Pressing S while holding W cancels the vector -> lift virtual finger instead of stalling Up.
+        let KeymapDown::Consumed { touches: down_s, .. } = engine.on_key_down("s") else { panic!("expected bound") };
+        assert_eq!(down_s.len(), 1);
+        assert_eq!(down_s[0].action, ACTION_UP);
+
+        // Releasing W leaves S active -> touch back down moving South.
+        let up_w = engine.on_key_up("w");
+        assert!(up_w.iter().any(|t| t.action == ACTION_DOWN));
     }
 }

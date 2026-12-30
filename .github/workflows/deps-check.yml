@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: deps-check-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -23,7 +27,7 @@ jobs:
       - name: Check pinned SAR and latest scrcpy
         env:
           GH_TOKEN: ${{ github.token }}
-          FAIL_ON_OUTDATED: ${{ inputs.fail_on_outdated || 'true' }}
+          FAIL_ON_OUTDATED: ${{ github.event_name != 'workflow_dispatch' || inputs.fail_on_outdated }}
         run: |
           set -euo pipefail
           pinned_sar="$(sed -n 's/^pub const PINNED_SAR_VERSION: &str = "\([^"]*\)";/\1/p' crates/droidiord-core/src/mic/sar_installer.rs | head -n1)"
@@ -33,28 +37,29 @@ jobs:
           fi
 
           sar_json="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/eiz/SynchronousAudioRouter/releases/latest)"
-          sar_tag="$(printf '%s' "$sar_json" | jq -r '.tag_name')"
-          sar_latest="${sar_tag#v}"
-          sar_url="$(printf '%s' "$sar_json" | jq -r '.html_url')"
+          sar_tag="$(printf '%s' "$sar_json" | jq -r '.tag_name // empty')"
+          if [ -z "$sar_tag" ]; then
+            echo "::error::Could not read SAR latest release tag_name"
+            exit 1
+          fi
+          sar_latest="${sar_tag#[vV]}"
+          sar_url="$(printf '%s' "$sar_json" | jq -r '.html_url // empty')"
           sar_msi_name="$(printf '%s' "$sar_json" | jq -r '[.assets[] | select(.name | ascii_downcase | endswith(".msi") and contains("x64"))][0].name // empty')"
           sar_msi_url="$(printf '%s' "$sar_json" | jq -r '[.assets[] | select(.name | ascii_downcase | endswith(".msi") and contains("x64"))][0].browser_download_url // empty')"
           sar_sums_url="$(printf '%s' "$sar_json" | jq -r '[.assets[] | select(.name | ascii_downcase == "sha256sums.txt" or ascii_downcase == "sha256sums")][0].browser_download_url // empty')"
           sar_sha=""
           if [ -n "$sar_msi_name" ] && [ -n "$sar_sums_url" ]; then
-            sar_sha="$(curl -fsSL "$sar_sums_url" | awk -v f="$sar_msi_name" '{sub(/^\*/, "", $2); if ($2 == f) print tolower($1)}' | head -n1 || true)"
+            sar_sha="$(curl -fsSL "$sar_sums_url" | awk -v f="$sar_msi_name" '{sub(/\r$/, ""); sub(/^\*/, "", $2); if ($2 == f) print tolower($1)}' | head -n1 || true)"
           fi
 
           scrcpy_json="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/Genymobile/scrcpy/releases/latest)"
-          scrcpy_tag="$(printf '%s' "$scrcpy_json" | jq -r '.tag_name')"
-          scrcpy_url="$(printf '%s' "$scrcpy_json" | jq -r '.html_url')"
+          scrcpy_tag="$(printf '%s' "$scrcpy_json" | jq -r '.tag_name // "unknown"')"
+          scrcpy_url="$(printf '%s' "$scrcpy_json" | jq -r '.html_url // empty')"
 
-          sar_outdated="false"
-          if [ "$sar_latest" != "$pinned_sar" ]; then
-            newest="$(printf '%s\n%s\n' "$pinned_sar" "$sar_latest" | sort -V | tail -n1)"
-            if [ "$newest" = "$sar_latest" ]; then
-              sar_outdated="true"
-            fi
-          fi
+          sar_outdated="$(jq -nr --arg p "$pinned_sar" --arg l "$sar_latest" '
+            def parse: split("-")[0] | split(".") | [ (.[0] // "0" | tonumber), (.[1] // "0" | tonumber), (.[2] // "0" | tonumber) ];
+            if ($l | parse) > ($p | parse) then "true" else "false" end
+          ')"
 
           {
             echo "## Upstream Dependency Check"

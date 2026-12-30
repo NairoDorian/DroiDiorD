@@ -286,6 +286,20 @@ fn parse_bounds(raw: &str) -> Option<(i32, i32, i32, i32)> {
     Some((x1.parse().ok()?, y1.parse().ok()?, x2.parse().ok()?, y2.parse().ok()?))
 }
 
+fn find_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (idx, ch) in s.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return Some(idx),
+            None => {}
+        }
+    }
+    None
+}
+
 /// Parses `uiautomator dump` XML into compact normalized interactive/labelled nodes,
 /// masking password fields and redacting card/OTP values.
 pub fn parse_ui_tree(xml: &str, screen_w: u32, screen_h: u32) -> Vec<UiNode> {
@@ -296,7 +310,7 @@ pub fn parse_ui_tree(xml: &str, screen_w: u32, screen_h: u32) -> Vec<UiNode> {
     let mut rest = xml;
     while let Some(pos) = rest.find("<node ") {
         rest = &rest[pos + 6..];
-        let Some(end) = rest.find('>') else { break };
+        let Some(end) = find_tag_end(rest) else { break };
         let attrs = parse_xml_attrs(&rest[..end]);
         rest = &rest[end + 1..];
 
@@ -561,18 +575,26 @@ async fn resolve_serial(args: &Value) -> Result<String> {
 }
 
 async fn check_sensitive_foreground(serial: &str) -> Result<()> {
-    if let Ok(list) = tasks::list(serial).await
-        && let Some(top) = list.iter().find(|t| t.display_id == 0 && t.visible && !t.home)
-        && is_sensitive_package(&top.package)
-    {
+    let list =
+        tasks::list(serial).await.map_err(|e| Error::other(format!("could not verify foreground app safety: {e}")))?;
+    if let Some(sensitive) = list.iter().find(|t| t.visible && !t.home && is_sensitive_package(&t.package)) {
         return Err(Error::other(format!(
             "blocked input: foreground app '{}' appears sensitive (banking/wallet/auth/lockscreen)",
-            top.package
+            sensitive.package
         )));
     }
     Ok(())
 }
 
+fn parse_logcat_level_arg(raw: Option<&str>) -> Result<Option<logcat::LogcatLevel>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let ch = s.chars().next().expect("non-empty").to_ascii_uppercase();
+    logcat::LogcatLevel::from_char(ch)
+        .map(Some)
+        .ok_or_else(|| Error::other(format!("unknown logcat level '{s}' (expected V/D/I/W/E/F)")))
+}
 fn parse_toggle(name: &str) -> Option<Toggle> {
     match name.trim().to_ascii_lowercase().as_str() {
         "wifi" | "wi-fi" => Some(Toggle::Wifi),
@@ -767,7 +789,11 @@ async fn run_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| Error::other("missing macro id or name"))?;
-            let speed = args.get("speed").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+            let speed = args.get("speed").and_then(Value::as_f64).unwrap_or(1.0);
+            if !speed.is_finite() {
+                return Err(Error::other("speed must be a finite number"));
+            }
+            let speed = speed as f32;
             let store = crate::store::Store::open_default()?;
             let macros: Vec<crate::macros::TouchMacro> = store.setting_or("macros", Vec::new());
             let found = macros
@@ -819,11 +845,7 @@ async fn run_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value> {
         "read_logcat" => {
             let serial = resolve_serial(args).await?;
             let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(200) as usize;
-            let min_level = args
-                .get("level")
-                .and_then(Value::as_str)
-                .and_then(|s| s.chars().next())
-                .and_then(logcat::LogcatLevel::from_char);
+            let min_level = parse_logcat_level_arg(args.get("level").and_then(Value::as_str))?;
             let query = args.get("query").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
             let entries: Vec<_> = logcat::snapshot(&serial, lines)
                 .await?
@@ -862,6 +884,9 @@ async fn run_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value> {
             if let (Some(nx), Some(ny)) =
                 (args.get("nx").and_then(Value::as_f64), args.get("ny").and_then(Value::as_f64))
             {
+                if !nx.is_finite() || !ny.is_finite() {
+                    return Err(Error::other("nx and ny must be finite numbers"));
+                }
                 device::send_tap_normalized(&serial, nx as f32, ny as f32, None).await?;
                 return Ok(text_result(Value::String(format!("tapped normalized ({nx:.3}, {ny:.3})"))));
             }
@@ -979,12 +1004,16 @@ pub async fn handle_request(req: Value, cfg: &McpConfig) -> Option<Value> {
 
 /// Runs the MCP JSON-RPC 2.0 server over stdin/stdout until EOF.
 pub async fn serve_stdio(cfg: McpConfig) -> Result<()> {
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let lines = BufReader::new(stdin.lock()).lines();
-    let mut out = stdout.lock();
-    for line in lines {
-        let line = line?;
+    loop {
+        let line = tokio::task::spawn_blocking(|| -> Result<Option<String>> {
+            let stdin = std::io::stdin();
+            let mut buf = String::new();
+            let n = BufReader::new(stdin.lock()).read_line(&mut buf)?;
+            Ok((n > 0).then_some(buf))
+        })
+        .await
+        .map_err(|e| Error::other(format!("stdin reader failed: {e}")))??;
+        let Some(line) = line else { break };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1000,8 +1029,15 @@ pub async fn serve_stdio(cfg: McpConfig) -> Result<()> {
         if let Some(msg) = reply {
             let mut bytes = serde_json::to_vec(&msg)?;
             bytes.push(b'\n');
-            out.write_all(&bytes)?;
-            out.flush()?;
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                out.write_all(&bytes)?;
+                out.flush()?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| Error::other(format!("stdout writer failed: {e}")))??;
         }
     }
     Ok(())
@@ -1110,5 +1146,23 @@ mod tests {
             assert_eq!(blocked_mic["result"]["isError"], true);
             assert!(blocked_mic["result"]["content"][0]["text"].as_str().unwrap().contains("--readonly"));
         });
+    }
+
+    #[test]
+    fn parse_ui_tree_handles_unescaped_gt_before_password_attr() {
+        let xml = r#"<hierarchy><node text="a -> secret123" password="true" clickable="true" bounds="[0,0][100,100]" /></hierarchy>"#;
+        let nodes = parse_ui_tree(xml, 1000, 1000);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].text, "***");
+        assert!(nodes[0].password);
+        assert!(nodes[0].clickable);
+    }
+
+    #[test]
+    fn logcat_level_arg_accepts_lowercase_and_rejects_invalid() {
+        assert_eq!(parse_logcat_level_arg(Some("warn")).unwrap(), Some(logcat::LogcatLevel::Warn));
+        assert_eq!(parse_logcat_level_arg(Some("e")).unwrap(), Some(logcat::LogcatLevel::Error));
+        assert_eq!(parse_logcat_level_arg(None).unwrap(), None);
+        assert!(parse_logcat_level_arg(Some("bogus")).is_err());
     }
 }

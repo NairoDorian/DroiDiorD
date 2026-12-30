@@ -3,4 +3,7 @@
 *.jks
 *.keystore
 *.minisign.key
+*-release.key
+*.msi
+*.apk.idsig
 .env

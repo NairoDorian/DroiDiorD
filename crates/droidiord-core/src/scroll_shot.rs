@@ -62,6 +62,12 @@ pub fn frames_nearly_equal(a: &RgbaFrame, b: &RgbaFrame) -> bool {
     if a.width != b.width || a.height != b.height || a.width == 0 || a.height == 0 {
         return false;
     }
+    let Some(expected) = (a.width as usize).checked_mul(a.height as usize).and_then(|px| px.checked_mul(4)) else {
+        return false;
+    };
+    if a.rgba.len() != expected || b.rgba.len() != expected {
+        return false;
+    }
     let sx = (a.width as usize / 48).max(1);
     let sy = (a.height as usize / 48).max(1);
     let mut total = 0.0_f32;
@@ -103,15 +109,16 @@ fn find_overlap_y(prev: &RgbaFrame, next: &RgbaFrame, top: u32, bottom: u32, str
     }
     let band_h = h - top - bottom;
     let strip_h = 48u32.min((band_h / 3).max(8));
+    let search_start = top.saturating_add(MIN_SCROLL_ADVANCE);
     let search_end = (h - bottom).saturating_sub(strip_h);
-    if search_end <= top {
+    if search_end < search_start {
         return None;
     }
     // Check a vertical band using coarse row sampling (every 2 rows) for speed.
     let row_step = if strip_h >= 24 { 2u32 } else { 1u32 };
     let mut best_y = None;
     let mut best_mad = f32::MAX;
-    for y in top..=search_end {
+    for y in search_start..=search_end {
         let mut sum = 0.0_f32;
         let mut count = 0u32;
         let mut sy = 0u32;
@@ -204,10 +211,13 @@ pub fn stitch_vertical_rgba(frames: &[RgbaFrame]) -> Result<StitchResult> {
             stop_reason = "reached end of scroll";
             break;
         }
-        let prev_dynamic_end = height.saturating_sub(sticky_bot);
-        // The bottom `dy` dynamic rows of `next` are newly revealed content.
-        let append_start = prev_dynamic_end.saturating_sub(dy).max(sticky_top);
-        let append_end = prev_dynamic_end;
+        // `prev` was emitted up to `height - last_bottom_bar`, so even if `sticky_bot` shifts
+        // between consecutive frame pairs, continuing from `last_bottom_bar` avoids dropping or
+        // duplicating rows.
+        let prev_emitted_end = height.saturating_sub(last_bottom_bar);
+        let next_dynamic_end = height.saturating_sub(sticky_bot);
+        let append_start = prev_emitted_end.saturating_sub(dy).max(sticky_top);
+        let append_end = next_dynamic_end;
         let add_h = append_end.saturating_sub(append_start);
         if out_height + add_h + sticky_bot > MAX_OUTPUT_HEIGHT {
             stop_reason = "reached maximum height";
@@ -308,5 +318,29 @@ mod tests {
         let f = RgbaFrame { width: 4, height: 4, rgba: vec![10; 64] };
         let res = stitch_vertical_rgba(&[f]).unwrap();
         assert_eq!((res.width, res.height, res.frames_used), (4, 4, 1));
+    }
+
+    #[test]
+    fn frames_nearly_equal_rejects_short_buffer_without_panicking() {
+        let a = RgbaFrame { width: 4, height: 4, rgba: vec![0; 10] };
+        let b = RgbaFrame { width: 4, height: 4, rgba: vec![0; 64] };
+        assert!(!frames_nearly_equal(&a, &b));
+    }
+
+    #[test]
+    fn handles_blank_top_band_and_varying_bottom_bar() {
+        let (w, win_h, top_bar) = (64u32, 240u32, 32u32);
+        let mut canvas = synthetic_canvas(w, 400);
+        // First 60 dynamic rows uniform white (blank margin below top header).
+        for px in canvas.iter_mut().take((w * 60) as usize) {
+            *px = [250, 250, 250, 255];
+        }
+        let f0 = capture_window(&canvas, w, win_h, top_bar, 40, 0);
+        let f1 = capture_window(&canvas, w, win_h, top_bar, 40, 72);
+        // Slightly taller bottom sticky bar on the trailing pair (e.g. toast/bar change).
+        let f2 = capture_window(&canvas, w, win_h, top_bar, 56, 136);
+        let res = stitch_vertical_rgba(&[f0, f1, f2]).unwrap();
+        assert_eq!(res.frames_used, 3);
+        assert!(res.height > win_h + 100);
     }
 }

@@ -23,7 +23,6 @@ enum Pick {
     Stop(String),
     MirrorInApp,
     OpenPhonePane,
-    ToggleSidebar,
     Refresh,
     Wireless,
     SendFiles,
@@ -63,15 +62,22 @@ impl DroidApp {
     }
 
     pub fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_palette_inner(true, window, cx);
+    }
+
+    fn close_palette_inner(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette_open {
             self.palette_open = false;
-            window.focus(&self.focus, cx);
+            if restore_focus {
+                window.focus(&self.focus, cx);
+            }
             cx.notify();
         }
     }
 
     fn run_pick(&mut self, pick: Option<Pick>, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_palette(window, cx);
+        let restore_focus = !self.desk.on && !matches!(pick, Some(Pick::OpenPhonePane));
+        self.close_palette_inner(restore_focus, window, cx);
         match pick {
             None | Some(Pick::Done) => {}
             Some(Pick::Tab(tab)) => self.switch_tab(tab, window, cx),
@@ -83,7 +89,6 @@ impl DroidApp {
                 self.set_desktop_mode(true, window, cx);
                 self.open_screen_in_pane(window, cx);
             }
-            Some(Pick::ToggleSidebar) => self.on_toggle_sidebar(&ToggleSidebar, window, cx),
             Some(Pick::Refresh) => {
                 self.refresh_devices(window, cx);
                 self.find_local_targets(window, cx);
@@ -191,7 +196,7 @@ impl DroidApp {
                 row(if self.sidebar_open { "Hide sidebar" } else { "Show sidebar" }, IconName::PanelLeft)
                     .keywords(["devices", "panel"])
                     .action(Box::new(ToggleSidebar)),
-                Pick::ToggleSidebar,
+                Pick::Done,
             ),
             (
                 row(if self.log_open { "Hide logs" } else { "Show logs" }, IconName::Terminal)
@@ -208,7 +213,8 @@ impl DroidApp {
                     if self.mic_running { "Stop phone mic stream" } else { "Start phone mic stream" },
                     if self.mic_running { IconName::MicOff } else { IconName::Mic },
                 )
-                .keywords(["audio", "microphone", "micpy", "sar", "voice"]),
+                .keywords(["audio", "microphone", "micpy", "sar", "voice"])
+                .disabled(!self.mic_running && none),
                 Pick::ToggleMicStream,
             ),
             (
@@ -216,7 +222,8 @@ impl DroidApp {
                     if self.virtual_mic.active { "Stop SAR virtual mic" } else { "Activate SAR virtual mic" },
                     IconName::AudioWaveform,
                 )
-                .keywords(["virtual", "microphone", "sar", "rename"]),
+                .keywords(["virtual", "microphone", "sar", "rename"])
+                .disabled(!self.virtual_mic.active && self.sar_available != Some(true)),
                 Pick::ToggleVirtualMic,
             ),
             (
@@ -233,6 +240,7 @@ impl DroidApp {
                     .keywords(["scrcpy", "adb", "tools", "download"]),
                 Pick::InstallScrcpy,
             ),
+            #[cfg(windows)]
             (
                 row(
                     &format!(

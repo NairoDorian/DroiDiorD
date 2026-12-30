@@ -2,16 +2,13 @@
 //!
 //! Talks strictly through the public Windows IOCTL control-device interface
 //! (`GUID_DEVINTERFACE_SYNCHRONOUSAUDIOROUTER`) to a user-installed SAR kernel
-//! driver — zero GPL driver code is vendored.
+//! driver — zero GPL user-mode code is vendored (the v0.14.0+ kernel driver is MIT Rust).
 //!
 //! Creates a virtual loopback playback endpoint (`<brand> Loopback`) and a
-//! custom-named virtual recording/microphone endpoint, then clocks 48 kHz
+//! custom-named virtual recording/microphone endpoint, then clocks 48 kHz or 44.1 kHz
 //! 32-bit integer PCM between their shared-memory ring buffers every 10 ms.
 
 use serde::{Deserialize, Serialize};
-
-/// Upstream releases page where users can install the optional SAR Windows driver.
-pub const SAR_RELEASE_URL: &str = "https://github.com/eiz/SynchronousAudioRouter/releases";
 
 /// Maximum UTF-16 code units supported by SAR for an endpoint friendly name.
 pub const MAX_VIRTUAL_MIC_NAME_LEN: usize = 63;
@@ -223,9 +220,6 @@ mod imp {
     const SAR_CREATE_ENDPOINT: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 2, METHOD_NEITHER, FILE_READ_DATA | FILE_WRITE_DATA);
     const SAR_WAIT_HANDLE_QUEUE: u32 =
         ctl_code(FILE_DEVICE_UNKNOWN, 3, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA);
-    #[allow(dead_code)]
-    const SAR_START_REGISTRY_FILTER: u32 =
-        ctl_code(FILE_DEVICE_UNKNOWN, 4, METHOD_NEITHER, FILE_READ_DATA | FILE_WRITE_DATA);
 
     /// `{C16E8D6C-C4CC-4C76-B11C-79B8414EA968}`
     pub const GUID_DEVINTERFACE_SYNCHRONOUSAUDIOROUTER: GUID = GUID::from_u128(0xc16e8d6c_c4cc_4c76_b11c_79b8414ea968);
@@ -294,6 +288,7 @@ mod imp {
     const DETAIL_DATA_CB_SIZE: u32 = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
     const DETAIL_DATA_PATH_OFFSET: usize = 4;
 
+    #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateFileW(
             lp_filename: PCWSTR,
@@ -582,6 +577,21 @@ mod imp {
             return;
         }
         let frames = dst.len() / (dst_channels * sample_size);
+        if dst_channels == 1 && src_channels > 1 && sample_size == 4 {
+            // Downmix multi-channel 32-bit PCM to mono by averaging all channels instead of dropping right.
+            for f in 0..frames {
+                let mut sum = 0i64;
+                for c in 0..src_channels {
+                    let s = (f * src_channels + c) * 4;
+                    let sample = i32::from_le_bytes([src[s], src[s + 1], src[s + 2], src[s + 3]]);
+                    sum += i64::from(sample);
+                }
+                let avg = (sum / src_channels as i64) as i32;
+                let d = f * 4;
+                dst[d..d + 4].copy_from_slice(&avg.to_le_bytes());
+            }
+            return;
+        }
         for f in 0..frames {
             for c in 0..dst_channels {
                 let sc = c.min(src_channels - 1);
@@ -759,17 +769,25 @@ mod imp {
             if response.virtual_address == 0 || response.actual_size == 0 {
                 return Err(Error::other("SAR driver returned an empty shared buffer"));
             }
-            if response.register_base as usize >= response.actual_size as usize {
-                return Err(Error::other("SAR driver returned a register file outside the shared section"));
+            let reg_base = response.register_base as usize;
+            let actual_size = response.actual_size as usize;
+            let reg_bytes = SAR_MAX_ENDPOINT_COUNT.checked_mul(std::mem::size_of::<SarEndpointRegisters>());
+            if !reg_base.is_multiple_of(std::mem::align_of::<SarEndpointRegisters>())
+                || reg_bytes.and_then(|n| reg_base.checked_add(n)).is_none_or(|end| end > actual_size)
+            {
+                return Err(Error::other("SAR driver returned an invalid or unaligned register file"));
             }
             self.shared_buffer = response.virtual_address as *mut u8;
-            self.shared_buffer_size = response.actual_size as usize;
-            // SAFETY: Bounds checked above against `actual_size`.
-            self.registers = unsafe { self.shared_buffer.add(response.register_base as usize).cast() };
+            self.shared_buffer_size = actual_size;
+            // SAFETY: Alignment and full register-table bounds checked above against `actual_size`.
+            self.registers = unsafe { self.shared_buffer.add(reg_base).cast() };
             Ok(())
         }
 
         fn create_endpoint(&mut self, name: &str, id: &str, is_recording: bool, channel_count: u32) -> Result<usize> {
+            if self.endpoint_count >= SAR_MAX_ENDPOINT_COUNT {
+                return Err(Error::other("SAR endpoint table is full"));
+            }
             let endpoint_type = if is_recording { SAR_ENDPOINT_TYPE_RECORDING } else { SAR_ENDPOINT_TYPE_PLAYBACK };
             let index = self.next_index;
             let mut request = SarCreateEndpointRequest::new(endpoint_type, index, channel_count.clamp(1, 2), id, name);
@@ -1012,6 +1030,7 @@ mod imp {
 
         fn advance(&self, index: usize, regs: &SarEndpointRegisters, old_pos: usize, chunk: usize) {
             let size = regs.buffer_size as usize;
+            let old_pos = old_pos % size;
             let new_pos = (old_pos + chunk) % size;
             if !crossed_notification_boundary(regs.notification_count, old_pos, new_pos, size) {
                 self.write_position_register(index, new_pos as u32);
@@ -1107,16 +1126,10 @@ mod imp {
         notification_thread: Option<std::thread::JoinHandle<()>>,
         mic_name: String,
         playback_name: String,
+        format: SarFormat,
     }
 
     impl SarBridge {
-        /// Creates a loopback playback endpoint and a custom-named virtual microphone endpoint
-        /// using the default format (`48 kHz`, stereo) and unity DSP settings.
-        #[allow(dead_code)]
-        pub fn start(mic_name: &str) -> Result<Self> {
-            Self::start_with_format(mic_name, SarFormat::default(), SarDspSettings::default())
-        }
-
         /// Creates a loopback playback endpoint (stereo) and a custom-named virtual microphone
         /// endpoint with the requested format and initial lock-free DSP settings.
         pub fn start_with_format(mic_name: &str, format: SarFormat, dsp: SarDspSettings) -> Result<Self> {
@@ -1159,7 +1172,12 @@ mod imp {
                 notification_thread: Some(notification_thread),
                 mic_name: rec_name,
                 playback_name: pb_name,
+                format: fmt,
             })
+        }
+
+        pub fn format(&self) -> SarFormat {
+            self.format
         }
 
         /// Updates DSP gain, noise gate, and mute atomically on the live 10 ms transport thread.
@@ -1310,10 +1328,15 @@ mod imp {
             map_channels(&stereo, 2, &mut same, 2, 1);
             assert_eq!(same, stereo);
 
-            let src: Vec<u8> = (0u8..16).collect();
+            let mut src = Vec::with_capacity(16);
+            for s in [100i32, 300, -400, 200] {
+                src.extend_from_slice(&s.to_le_bytes());
+            }
             let mut dst = [0u8; 8];
             map_channels(&src, 2, &mut dst, 1, 4);
-            assert_eq!(dst, [0, 1, 2, 3, 8, 9, 10, 11]);
+            let out =
+                [i32::from_le_bytes(dst[0..4].try_into().unwrap()), i32::from_le_bytes(dst[4..8].try_into().unwrap())];
+            assert_eq!(out, [200, -100]);
         }
 
         #[test]
@@ -1348,13 +1371,12 @@ mod imp {
     pub struct SarBridge;
 
     impl SarBridge {
-        #[allow(dead_code)]
-        pub fn start(_mic_name: &str) -> Result<Self> {
-            Self::start_with_format(_mic_name, SarFormat::default(), SarDspSettings::default())
-        }
-
         pub fn start_with_format(_mic_name: &str, _format: SarFormat, _dsp: SarDspSettings) -> Result<Self> {
             Err(Error::other("Synchronous Audio Router virtual microphones are Windows-only"))
+        }
+
+        pub fn format(&self) -> SarFormat {
+            SarFormat::default()
         }
 
         pub fn set_dsp(&self, _dsp: SarDspSettings) {}

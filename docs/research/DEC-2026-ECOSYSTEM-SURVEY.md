@@ -91,10 +91,10 @@ Across the newest open-source iOS repos, **Apple's iOS 27+ CoreDevice stack** el
 
 ### Queued Next Milestones
 - D3D11 zero-copy NV12 decode & GPU conversion + oldest-first pacing (`zenlink-video`).
-- Local MCP server (`--mcp`) with semantic UI tree, 15-min grants, and OTP redaction (`paneless`, `another`, `phonedriver`).
-- Work Profile / Cloned-app enumeration & launch in `helper.jar` (`paneless`).
-- Ghost click-through overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT`, `zenlink`).
-- Scrolling screenshot capture & sticky-bar stitcher (`paneless`).
+- ~~Local MCP server (`--mcp`) with semantic UI tree, 15-min grants, and OTP redaction (`paneless`, `another`, `phonedriver`).~~ *(shipped — 25 tools)*
+- ~~Work Profile / Cloned-app enumeration & launch in `helper.jar` (`paneless`).~~ *(shipped)*
+- ~~Ghost click-through overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT`, `zenlink`).~~ *(shipped — `Ctrl+Alt+Shift+G`)*
+- ~~Scrolling screenshot capture & sticky-bar stitcher (`paneless`).~~ *(shipped)*
 - Phone-as-webcam via `scrcpy` camera mode + `IMFVirtualCamera` (`plugcam`).
-- Virtualized `adb logcat` viewer tab using `uniform_list` (`LogAnalysis`, `ADBugger`).
+- ~~Virtualized `adb logcat` viewer tab using `uniform_list` (`LogAnalysis`, `ADBugger`).~~ *(shipped)*
 - Optional iOS 27+ support via `idevice` (MIT) once `DeviceKind` abstraction lands.

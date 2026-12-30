@@ -13,11 +13,11 @@ except where they decide how pictures reach the UI.
 
 | Prefix | Path |
 |---|---|
-| `N/` | `C:\Users\Z\Downloads\PROJECTS\NodeVibeCode-NdVbCd\Noodle\` |
+| `N/` | `<PROJECTS>/NodeVibeCode-NdVbCd/Noodle/` |
 | `E/` | `N/apps/editor/src/` (the only GPUI app in Noodle) |
-| `ND/` | `C:\Users\Z\Downloads\PROJECTS\NodeVibeCode-NdVbCd\docs\` (Noodle's TRAPS, ROADMAP, architecture) |
+| `ND/` | `<PROJECTS>/NodeVibeCode-NdVbCd/docs/` (Noodle's TRAPS, ROADMAP, architecture) |
 | `NP/` | `N/crates/noodle-platform/src/` (native window, tray, processes; no GPUI dependency) |
-| `D/` | `C:\Users\Z\Downloads\PROJECTS\SRCPY_GUI_OMEGA\DroiDiorD\` |
+| `D/` | `<PROJECTS>/SRCPY_GUI_OMEGA/DroiDiorD/` |
 | `A/` | `D/apps/droidiord/src/` |
 | `gpui/` | `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-pre-0.3.16/src/` |
 | `gpc/` | same registry, `gpui-component-0.13.0/src/` |

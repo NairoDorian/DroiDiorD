@@ -9577,7 +9577,6 @@ dependencies = [
  "droidiord-update",
  "minisign",
  "serde_json",
- "sha2",
  "tokio",
  "zip",
 ]

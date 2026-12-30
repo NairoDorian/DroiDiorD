@@ -29,7 +29,6 @@ pub struct DexSession {
 /// An in-progress Android 11+ QR pairing flow (see `discovery.rs`).
 pub struct PairingSession {
     pub id: u64,
-    pub name: String,
     pub cancel: Arc<AtomicBool>,
 }
 

@@ -71,12 +71,6 @@ pub fn parse(json: &str) -> Result<Backup> {
         return Err(Error::other("Invalid backup: the presets list is missing."));
     }
     let backup: Backup = serde_json::from_value(value)?;
-    if !readable_version(&backup.version) {
-        return Err(Error::Other(format!(
-            "This backup has format {}, made by a newer version; this build reads up to {FORMAT_VERSION}.",
-            backup.version
-        )));
-    }
     Ok(backup)
 }
 

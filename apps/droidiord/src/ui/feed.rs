@@ -583,7 +583,7 @@ impl DroidApp {
             Some(path) => {
                 gpui_kit::img(path.clone()).flex_none().w(px(44.0)).h(px(44.0)).rounded(px(6.0)).into_any_element()
             }
-            None => self.badge(&media.package, &label, 28.0),
+            None => self.badge_for(serial, &media.package, &label, 28.0),
         };
         Some(
             h_flex()
@@ -751,7 +751,7 @@ impl DroidApp {
             .items_start()
             .p_1()
             .rounded(px(6.0))
-            .child(self.badge(&n.package, &label, 24.0))
+            .child(self.badge_for(serial, &n.package, &label, 24.0))
             .child(
                 v_flex()
                     .flex_1()

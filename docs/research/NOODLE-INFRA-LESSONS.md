@@ -6,7 +6,7 @@ scope here. Nothing in Noodle was changed or built. Line numbers are as of 2026-
 
 Path prefixes used in the citations:
 
-| Prefix | Folder under `C:\Users\Z\Downloads\PROJECTS\` |
+| Prefix | Folder under `<PROJECTS>/` |
 |---|---|
 | `N/` | `NodeVibeCode-NdVbCd/Noodle/` (the Noodle workspace) |
 | `NR/` | `NodeVibeCode-NdVbCd/` (Noodle's repository root: `docs/`, `.github/`) |

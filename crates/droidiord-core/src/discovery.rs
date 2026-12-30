@@ -102,7 +102,13 @@ fn browse_blocking(types: &[&str], timeout: Duration) -> Result<Vec<DiscoveredDe
     let daemon = ServiceDaemon::new().map_err(|e| Error::Other(format!("mDNS: {e}")))?;
     let mut receivers = Vec::new();
     for ty in types {
-        let rx = daemon.browse(ty).map_err(|e| Error::Other(format!("mDNS browse {ty}: {e}")))?;
+        let rx = match daemon.browse(ty) {
+            Ok(rx) => rx,
+            Err(e) => {
+                let _ = daemon.shutdown();
+                return Err(Error::Other(format!("mDNS browse {ty}: {e}")));
+            }
+        };
         receivers.push(rx);
     }
 
@@ -254,7 +260,7 @@ pub fn start_qr_pairing(core: &Core) -> Result<QrPairing> {
     let session_id = core.state().next_generation();
     let cancel = Arc::new(AtomicBool::new(false));
     if let Ok(mut slot) = core.state().pairing.lock() {
-        *slot = Some(PairingSession { id: session_id, name: name.clone(), cancel: cancel.clone() });
+        *slot = Some(PairingSession { id: session_id, cancel: cancel.clone() });
     }
 
     let emitter = core.clone();
@@ -281,7 +287,10 @@ pub fn start_qr_pairing(core: &Core) -> Result<QrPairing> {
         };
         let rx = match daemon.browse(SVC_PAIRING) {
             Ok(r) => r,
-            Err(e) => return emit(PairingStage::Failed, format!("mDNS browse failed: {e}"), None),
+            Err(e) => {
+                let _ = daemon.shutdown();
+                return emit(PairingStage::Failed, format!("mDNS browse failed: {e}"), None);
+            }
         };
 
         // Phase 1: wait (up to 3 min) for the pairing service named after our QR.

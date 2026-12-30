@@ -1,7 +1,7 @@
 //! Thin async wrapper around the `adb` CLI.
 
 use crate::error::{Error, Result};
-use crate::process::{std_command, tokio_command};
+use crate::process::tokio_command;
 use crate::{Core, CoreEvent};
 use serde::{Deserialize, Serialize};
 
@@ -170,7 +170,8 @@ pub async fn get_device_wlan_ip(serial: &str) -> Result<Option<String>> {
 
     let text = String::from_utf8_lossy(&output.stdout);
     for line in text.lines() {
-        if line.contains("wlan0")
+        let has_wlan = line.split_whitespace().any(|tok| tok.starts_with("wlan") || tok.starts_with("swlan"));
+        if has_wlan
             && let Some(src_part) = line.split("src ").nth(1)
             && let Some(ip) = src_part.split_whitespace().next()
         {
@@ -198,7 +199,7 @@ pub async fn usb_to_wireless(serial: &str, port: u16) -> Result<String> {
     // adbd restarts in TCP mode; give it a moment before connecting.
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     connect(&ip, port).await?;
-    Ok(format!("{ip}:{port}"))
+    Ok(format_host_port(&ip, port))
 }
 
 /// `adb disconnect <address>`.
@@ -270,11 +271,6 @@ pub async fn kill_server() -> Result<()> {
     Ok(())
 }
 
-/// Blocking `adb kill-server`, for application shutdown.
-pub fn kill_server_sync() {
-    let _ = std_command(&adb_bin()).arg("kill-server").output();
-}
-
 /// Run `adb track-devices` forever and emit [`CoreEvent::DevicesUpdated`] on
 /// every change, so the UI never polls.
 ///
@@ -309,6 +305,7 @@ pub fn spawn_device_tracker(core: Core) {
             };
             backoff_ms = 1000;
 
+            let mut receiver_closed = false;
             if let Some(mut stdout) = child.stdout.take() {
                 let mut len_buf = [0u8; 4];
                 while stdout.read_exact(&mut len_buf).await.is_ok() {
@@ -329,13 +326,14 @@ pub fn spawn_device_tracker(core: Core) {
                     if let Ok(devices) = list_devices().await
                         && !weak.emit(CoreEvent::DevicesUpdated(devices))
                     {
+                        receiver_closed = true;
                         break;
                     }
                 }
             }
 
             let _ = child.kill().await;
-            if weak.is_shutting_down() {
+            if receiver_closed || weak.is_shutting_down() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;

@@ -79,6 +79,16 @@ impl Render for DroidApp {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.on_files_dropped(paths.paths().to_vec(), window, cx);
             }))
+            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && (this.start_menu_open || this.open_folder.is_some() || this.desk_drawer_open)
+                {
+                    this.start_menu_open = false;
+                    this.open_folder = None;
+                    this.desk_drawer_open = false;
+                    cx.notify();
+                }
+            }))
             .child(body)
             .children(modal)
             .children(palette)
@@ -94,10 +104,10 @@ impl DroidApp {
         let content: AnyElement = match self.tab {
             Tab::Mirror => self.render_mirror(window, cx).into_any_element(),
             Tab::Desktop => self.render_desktop(window, cx).into_any_element(),
-            Tab::Apps => self.render_apps(window, cx).into_any_element(),
+            Tab::Apps => self.render_apps(cx).into_any_element(),
             Tab::Files => self.render_files(cx).into_any_element(),
             Tab::Wall => self.render_wall(window, cx).into_any_element(),
-            Tab::Audio => self.render_audio(window, cx).into_any_element(),
+            Tab::Audio => self.render_audio(cx).into_any_element(),
             Tab::Settings => self.render_settings(window, cx).into_any_element(),
         };
         let dock = self.render_log_dock(window, cx);

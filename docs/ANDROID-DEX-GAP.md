@@ -1,5 +1,10 @@
 # Android-Dex vs DroiDiorD: feature gap
 
+> **Historical baseline (2026-12-21).** Many items marked `no` or `partial` below have since shipped
+> (built-in WASAPI audio, MCP server, Work Profile apps, Ghost click-through mode, gaming keymapper,
+> touch macros, live logcat viewer, scrolling screenshots, SAR virtual microphone). See
+> [`../README.md`](../README.md) and [`PLAN.md`](PLAN.md) for current status.
+
 Dated 2026-12-21. Android-Dex (Shrey113, closed source, Flutter host + `androiddex.jar` run through
 `app_process` + `AndroidDex.apk` companion) publishes only docs, screenshots and release notes, so
 every Android-Dex row below rests on that documentation, not on code. DroiDiorD rows were checked

@@ -55,7 +55,7 @@ Prefer keeping your device sidebar and live phone feed visible? The **Desktop** 
 
 ### Mirror Workspace & Rich Device Telemetry
 
-The **Mirror** tab exposes the full `scrcpy 5.0.1` option surface generated from a single typed schema — searchable, grouped, with advanced flags hidden until toggled, device-detected encoders/displays/cameras/apps, presets, history, automatic start-failure fallback ladder (saved per device), and a live CLI command preview with `.bat`/`.sh` export.
+The **Mirror** tab exposes the full `scrcpy 5.2` option surface generated from a single typed schema — searchable, grouped, with advanced flags hidden until toggled, device-detected encoders/displays/cameras/apps, presets, history, automatic start-failure fallback ladder (saved per device), and a live CLI command preview with `.bat`/`.sh` export.
 
 The collapsible **Device Sidebar** (`Ctrl+B`) provides live `adb track-devices` updates, local emulator/AVD/WSA detection and headless AVD start/stop, Wi-Fi pairing (IP, pairing code, native QR code, LAN mDNS scan, USB → Wi-Fi), per-device nicknames and overrides, **rich battery telemetry** (charge %, temperature, AC/USB/Wireless plug state, voltage, health, technology), and two-way clipboard actions.
 
@@ -107,7 +107,7 @@ Select multiple online devices to preview live screen captures (with optional **
 
 ### 10 Themes, Updates & Connection Doctor
 
-Switch between **10 curated themes** with live mini window-preview swatches (`AMOLED Black`, `Ultraviolet`, `Emerald Matrix`, `Solar Amber`, `Deep Ocean`, `Cyber Rose`, `Dracula Dark`, `Desert Teal`, `Fluent Mica`, `Monochrome Pro`). Built-in **Diagnostics Doctor** checks `scrcpy` (3.3.4 security floor), `adb` & Platform Tools (36.0.2 floor, blocking 36.0.1), `adb` server port `5037`, data folder writability, and every connected device's authorization state — both in Settings and via `droidiord --doctor`.
+Switch between **10 curated themes** with live mini window-preview swatches (`AMOLED Black`, `Ultraviolet`, `Emerald Matrix`, `Solar Amber`, `Deep Ocean`, `Cyber Rose`, `Dracula Dark`, `Desert Teal`, `Fluent Mica`, `Monochrome Pro`). Built-in **Diagnostics Doctor** checks `scrcpy` (3.3.4 security floor), `adb` & Platform Tools (36.0.2 floor, blocking 36.0.1), `adb` server port `5037`, data folder writability, every connected device's authorization state, and optional SAR driver status on Windows — both in Settings and via `droidiord --doctor`.
 
 | 10 Themes, Tools & Update Lanes | Connection Doctor & Diagnostics Console |
 | :---: | :---: |
@@ -208,7 +208,7 @@ The toolchain is pinned to a dated nightly (`rust-toolchain.toml`); `rustup` ins
 ### CLI Flags
 
 ```sh
-droidiord --doctor          # read-only environment, scrcpy/adb policy, port 5037 & device check
+droidiord --doctor          # read-only environment, scrcpy/adb policy, port 5037, SAR & device check
 droidiord --mcp --readonly  # local stdio MCP server (15 read-only tools, OTP/card redaction)
 droidiord --mcp             # local stdio MCP server (+10 guarded control tools, blocks payment/auth apps)
 droidiord --install         # per-user install (no admin) into %LOCALAPPDATA%\Programs\DroiDiorD
@@ -230,17 +230,17 @@ Use **Settings › Diagnostics › Copy MCP config** to copy ready-to-paste `mcp
 
 ---
 
-### Audio / Mic Tab & Windows Virtual Microphone (SAR)
+## Audio / Mic Tab & Windows Virtual Microphone (SAR)
 
 Turn any connected Android phone into a real, custom-named **Windows microphone** for Discord, OBS, Zoom, or Teams using the pinned, WHCP-signed [Synchronous Audio Router](https://github.com/eiz/SynchronousAudioRouter/releases/tag/v0.14.0) driver (`v0.14.0`, Secure Boot compatible, MIT Rust kernel driver — no GPL code vendored, no forced installs). Features:
 
 - **Bundled pinned SAR driver (`v0.14.0`):** Windows x64 releases pack the SHA-256-verified official signed MSI at `drivers/SynchronousAudioRouter-0.14.0.433-x64.msi` for offline one-click installation (`REQUIREADMINUSER=Any`). End users never get separate SAR update nags — maintainers track upstream releases via `cargo xtask deps` and `.github/workflows/deps-check.yml` and bump the bundled version with app releases.
 - **Custom-named & live-renamable virtual mic:** Create, stop, or live-rename the Windows recording endpoint (up to 63 UTF-16 characters), choose `48 kHz` / `44.1 kHz` and Stereo/Mono; active streams seamlessly re-route to the updated endpoint.
-- **Live VU meter & lock-free mic DSP:** 16-segment peak/RMS signal meter, `Phone Audio In` / `Windows App Listening` activity LEDs, soft-limited **mic boost (`50–200%`)**, and **noise gate** (80 ms smooth hold).
+- **Live VU meter & lock-free mic DSP:** 16-segment peak/RMS signal meter, `Phone Audio In` / `Windows App Listening` activity LEDs, soft-limited **mic boost (`0–200%`, quick presets `50–200%`)**, and **noise gate** (80 ms smooth hold).
 - **Full `Micpy` workflow:** 4 latency presets (`10ms RAW`, `25ms Game`, `50ms Bal`, `120ms Hi-Fi`), all 11 `scrcpy --audio-source` modes, `raw`/`opus`/`aac`/`flac` codecs, bitrate and buffer tuning, `--no-window` / `--require-audio` / `--stay-awake` / `--turn-screen-off` / `--audio-dup` / `--power-off-on-close`, and codec-matched `--record` capture.
 - **Per-app Windows routing, tray toggle & WASAPI volume:** Live `ISimpleAudioVolume` volume slider and mute, system tray **Phone mic stream** toggle, sidebar right-click **Use as PC microphone**, active/all render & capture endpoint lists, WinRT `AudioPolicyConfig` per-process routing (auto-cleaned on exit), and one-click **Open Windows Volume Mixer**.
 
-### Always Up-to-Date `scrcpy` & Custom Path Picker
+## Always Up-to-Date `scrcpy` & Custom Path Picker
 
 - Automatic semver-aware update checks against `Genymobile/scrcpy` (latest: **`v5.2`**) with header update pill and opt-in **Auto-update managed scrcpy on start** toggle.
 - Native **Browse scrcpy…** (direct `scrcpy.exe` with automatic sibling `adb.exe` lookup), **Browse folder…**, and **Reset** buttons plus live source badges (`Custom path`, `Managed install`, `System PATH`).
@@ -264,9 +264,12 @@ Plain `cargo build` binaries report as **local builds** and never self-update. L
 
 ```sh
 cargo xtask gate                      # rules check, fmt --check, clippy -D warnings, tests
+cargo xtask deps [--strict]           # maintainer check: pinned SAR & local scrcpy vs upstream
+cargo xtask bump                      # cargo update to newest compatible deps + advisory deps check
 cargo xtask helper                    # rebuild embedded helper.jar (requires Android SDK)
 cargo xtask companion                 # rebuild embedded companion.apk (requires Android SDK)
-cargo xtask release --lane dev        # build, zip, SHA-256, sign, manifest in target/release-out/
+cargo xtask release --lane dev        # build, zip (packs SAR MSI on win64), SHA-256, sign, manifest
+cargo xtask release-sign <file> ...   # sign a release archive separately (used by CI)
 cargo xtask release-keygen <folder>   # generate a signing key (keep outside the repo)
 cargo xtask install-dev               # install a local release build for the current user
 cargo xtask repos                     # fetch & fast-forward ../repos reference projects

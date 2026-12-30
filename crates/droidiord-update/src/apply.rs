@@ -177,9 +177,15 @@ pub fn swap_in(staged: &Path, install: &Path) -> Result<SwapRecord> {
         for relative in staged_files(staged).map_err(|e| std::io::Error::other(e.to_string()))? {
             let target = install.join(&relative);
             if target.exists() {
-                let aside = previous.join(&relative);
+                let mut aside = previous.join(&relative);
                 if let Some(parent) = aside.parent() {
                     std::fs::create_dir_all(parent)?;
+                }
+                if std::fs::remove_file(&aside).is_err() && aside.exists() {
+                    aside = install.join(format!("{PREVIOUS_DIR}.{}", std::process::id())).join(&relative);
+                    if let Some(parent) = aside.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
                 }
                 retry_fs(|| std::fs::rename(&target, &aside))?;
                 record.moved_aside.push(relative.clone());
@@ -293,7 +299,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("droidiord-apply-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("{}-apply-{name}-{}", brand::SLUG, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -318,20 +324,21 @@ mod tests {
     fn swap_then_roll_back_restores_the_install() {
         let staged = temp("staged");
         let install = temp("install");
-        std::fs::write(staged.join("droidiord.exe"), b"new").unwrap();
+        let exe = brand::exe_file();
+        std::fs::write(staged.join(&exe), b"new").unwrap();
         std::fs::write(staged.join("NEW.txt"), b"added").unwrap();
         std::fs::write(staged.join("staged.json"), b"{}").unwrap();
-        std::fs::write(install.join("droidiord.exe"), b"old").unwrap();
+        std::fs::write(install.join(&exe), b"old").unwrap();
         std::fs::write(install.join("keep.txt"), b"user file").unwrap();
 
         let record = swap_in(&staged, &install).unwrap();
-        assert_eq!(std::fs::read(install.join("droidiord.exe")).unwrap(), b"new");
+        assert_eq!(std::fs::read(install.join(&exe)).unwrap(), b"new");
         assert!(install.join("NEW.txt").exists());
         assert!(!install.join("staged.json").exists());
-        assert_eq!(std::fs::read(install.join(PREVIOUS_DIR).join("droidiord.exe")).unwrap(), b"old");
+        assert_eq!(std::fs::read(install.join(PREVIOUS_DIR).join(&exe)).unwrap(), b"old");
 
         roll_back(&install, &record);
-        assert_eq!(std::fs::read(install.join("droidiord.exe")).unwrap(), b"old");
+        assert_eq!(std::fs::read(install.join(&exe)).unwrap(), b"old");
         assert!(!install.join("NEW.txt").exists());
         assert_eq!(std::fs::read(install.join("keep.txt")).unwrap(), b"user file");
         let _ = std::fs::remove_dir_all(&staged);

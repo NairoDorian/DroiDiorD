@@ -1,5 +1,5 @@
 /// Backend error. `Display` is the text shown to the user (after
-/// [`crate::friendly::explain`] has had a chance to replace it with a hint).
+/// [`crate::friendly::classify`] has had a chance to replace it with a hint).
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io error: {0}")]

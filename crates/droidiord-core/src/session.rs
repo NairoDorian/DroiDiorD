@@ -53,10 +53,11 @@ pub(crate) fn stream_lines<R>(core: Core, source: String, reader: R)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
+    let task_core = core.clone();
+    core.spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            core.emit(CoreEvent::Log { source: source.clone(), line });
+            task_core.emit(CoreEvent::Log { source: source.clone(), line });
         }
     });
 }
@@ -66,11 +67,12 @@ where
 /// of `child.wait()` because the `Child` lives inside the state map so `stop`
 /// can kill it; the lock is never held across an await.
 fn spawn_exit_watcher(core: Core, serial: String, generation: u64) {
-    tokio::spawn(async move {
+    let task_core = core.clone();
+    core.spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let outcome = {
-                let Ok(mut map) = core.state().sessions.lock() else { return };
+                let Ok(mut map) = task_core.state().sessions.lock() else { return };
                 match map.get_mut(&serial) {
                     // Replaced by a newer session for the same serial: stand down.
                     Some(s) if s.generation != generation => return,
@@ -91,17 +93,14 @@ fn spawn_exit_watcher(core: Core, serial: String, generation: u64) {
             };
             if let Some(code) = outcome {
                 tracing::info!(serial, ?code, "scrcpy exited");
-                core.emit(CoreEvent::MirrorExit { serial: serial.clone(), code });
-                core.emit(CoreEvent::MirrorStatus { serial: serial.clone(), running: false });
+                task_core.emit(CoreEvent::MirrorExit { serial: serial.clone(), code });
+                task_core.emit(CoreEvent::MirrorStatus { serial: serial.clone(), running: false });
                 return;
             }
         }
     });
 }
 
-/// Launch a scrcpy session for `config` and stream its output as
-/// [`CoreEvent::Log`]. Tracks the child keyed by serial so several devices can
-/// run in parallel. Must run on the core runtime ([`Core::spawn`]).
 /// [`crate::process::tie_to_app`] for a tokio child (its handle is gone once it exited).
 pub(crate) fn tie_child(child: &tokio::process::Child) {
     #[cfg(windows)]
@@ -118,6 +117,9 @@ pub(crate) fn tie_child(child: &tokio::process::Child) {
     let _ = child;
 }
 
+/// Launch a scrcpy session for `config` and stream its output as
+/// [`CoreEvent::Log`]. Tracks the child keyed by serial so several devices can
+/// run in parallel. Must run on the core runtime ([`Core::spawn`]).
 pub async fn start(core: &Core, config: ScrcpyConfig) -> Result<()> {
     let bin = resolve_binary("scrcpy", None).ok_or(Error::BinaryNotFound)?;
     let serial = config.serial.clone().unwrap_or_default();
@@ -162,15 +164,6 @@ pub fn stop(core: &Core, serial: &str) {
         let _ = session.child.start_kill();
     }
     core.emit(CoreEvent::MirrorStatus { serial: serial.to_string(), running: false });
-}
-
-/// Stop every mirror session. Returns how many were running.
-pub fn stop_all(core: &Core) -> usize {
-    let serials = core.state().running_serials();
-    for serial in &serials {
-        stop(core, serial);
-    }
-    serials.len()
 }
 
 #[cfg(test)]

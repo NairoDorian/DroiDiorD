@@ -134,6 +134,10 @@ impl DroidApp {
 
     fn wall_tile_and_mirror(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let targets: Vec<String> = self.wall_targets().into_iter().filter(|s| !self.running.contains(s)).collect();
+        if targets.is_empty() {
+            self.info(window, cx, "All selected devices are already mirroring.");
+            return;
+        }
         let columns = if targets.len() <= 4 { 2 } else { 3 };
         for (i, serial) in targets.iter().enumerate() {
             let mut config = self.launch_config_for(serial);
@@ -549,16 +553,34 @@ impl DroidApp {
                         )
                         .child(preview)
                         .when(sync_tap && has_preview, |el| {
+                            let res_opt = self
+                                .telemetry
+                                .get(&serial)
+                                .and_then(|t| t.screen_resolution.as_deref())
+                                .and_then(droidiord_core::device::parse_resolution);
                             el.on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                                     if let Some(bounds) = bounds_cell.get() {
-                                        let w = f32::from(bounds.size.width).max(1.0);
-                                        let h = f32::from(bounds.size.height).max(1.0);
-                                        let nx = ((f32::from(e.position.x) - f32::from(bounds.origin.x)) / w)
-                                            .clamp(0.0, 1.0);
-                                        let ny = ((f32::from(e.position.y) - f32::from(bounds.origin.y)) / h)
-                                            .clamp(0.0, 1.0);
+                                        let cw = f32::from(bounds.size.width).max(1.0);
+                                        let ch = f32::from(bounds.size.height).max(1.0);
+                                        let (ox, oy, iw, ih) = match res_opt {
+                                            Some((rw, rh)) if rw > 0 && rh > 0 => {
+                                                let (fw, fh) = (rw as f32, rh as f32);
+                                                let scale = (cw / fw).min(ch / fh);
+                                                let dw = fw * scale;
+                                                let dh = fh * scale;
+                                                (
+                                                    f32::from(bounds.origin.x) + (cw - dw) * 0.5,
+                                                    f32::from(bounds.origin.y) + (ch - dh) * 0.5,
+                                                    dw,
+                                                    dh,
+                                                )
+                                            }
+                                            _ => (f32::from(bounds.origin.x), f32::from(bounds.origin.y), cw, ch),
+                                        };
+                                        let nx = ((f32::from(e.position.x) - ox) / iw.max(1.0)).clamp(0.0, 1.0);
+                                        let ny = ((f32::from(e.position.y) - oy) / ih.max(1.0)).clamp(0.0, 1.0);
                                         this.wall_broadcast_tap(nx, ny, window, cx);
                                     }
                                 }),
@@ -678,6 +700,7 @@ impl DroidApp {
                             .primary()
                             .icon(IconName::Play)
                             .label("Run")
+                            .disabled(self.wall_targets().is_empty())
                             .loading(self.is_busy("shell"))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.wall_run_shell(window, cx))),
                     ),

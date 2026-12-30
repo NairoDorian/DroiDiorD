@@ -9,7 +9,7 @@ use droidiord_mirror::keys::{self, keycode};
 use droidiord_mirror::proto::{Position, action, button};
 use droidiord_mirror::{ControlMsg, MirrorEvent, MirrorHandle, MirrorOptions};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Bounds, ClickEvent, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
@@ -112,7 +112,7 @@ pub fn open(
 pub enum PhoneEvent {
     /// The session is running or starting (`true`) or ended (`false`).
     /// The taskbar keeps its own copy: reading the entity from another window's
-    /// render would make gpui-pre treat that window as the entity's window.
+    /// render would make gpui treat that window as the entity's window.
     Live(bool),
     /// The virtual display now has this size in device pixels.
     DisplayResized(u16, u16),
@@ -343,6 +343,7 @@ impl PhoneWindow {
                     match result {
                         Ok(handle) => {
                             handle.set_hidden(!view.shown);
+                            handle.set_muted(view.muted);
                             view.handle = Some(Arc::new(handle));
                         }
                         Err(e) => {
@@ -1321,6 +1322,7 @@ impl PhoneWindow {
                     Button::new("win-mute")
                         .ghost()
                         .small()
+                        .toggled(self.muted)
                         .icon(if self.muted { IconName::VolumeX } else { IconName::Volume2 })
                         .tooltip(if self.muted { "Unmute audio" } else { "Mute audio" })
                         .on_click(cx.listener(|view, _, _, cx| view.toggle_mute(cx))),
@@ -1332,6 +1334,7 @@ impl PhoneWindow {
                         Button::new("win-pin")
                             .ghost()
                             .small()
+                            .toggled(self.always_on_top)
                             .icon(if self.always_on_top { IconName::PinOff } else { IconName::Pin })
                             .tooltip(if self.always_on_top {
                                 "Unpin window from top"
@@ -1494,6 +1497,7 @@ impl PhoneWindow {
                     .ghost()
                     .small()
                     .toggled(self.macro_playing)
+                    .disabled(self.last_macro.is_none() && !self.macro_playing)
                     .icon(IconName::Repeat)
                     .tooltip(if self.macro_playing { "Stop macro replay" } else { "Replay last recorded macro" })
                     .on_click(cx.listener(|view, _, window, cx| view.toggle_macro_replay(window, cx))),
@@ -1502,6 +1506,7 @@ impl PhoneWindow {
                 Button::new("win-screen-off")
                     .ghost()
                     .small()
+                    .toggled(self.screen_off)
                     .icon(if self.screen_off { IconName::Eye } else { IconName::MonitorOff })
                     .tooltip(if self.screen_off {
                         "Turn phone screen on"
@@ -1532,7 +1537,13 @@ impl Render for PhoneWindow {
                     .left_0()
                     .size_full(),
             )
-            .when(self.ghost, |el| {
+            .bg(gpui_kit::black())
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_scroll(cx.listener(Self::on_scroll));
+        let overlays = |el: gpui_kit::Stateful<gpui_kit::Div>| {
+            el.when(self.ghost, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -1563,44 +1574,38 @@ impl Render for PhoneWindow {
                 )
             })
             .children(self.render_keymap_overlay(sw, sh))
-            .bg(gpui_kit::black())
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
-            .on_scroll(cx.listener(Self::on_scroll));
+        };
         let show_overlay = self.ended || !self.status.is_empty();
         let screen = match &self.image {
             Some(image) => {
                 // Fit by hand: `img().size_full()` drew the frame at its natural size here.
                 let (fw, fh) = (self.frame_size.0.max(1) as f32, self.frame_size.1.max(1) as f32);
                 let fit = (sw / fw).min(sh / fh);
-                screen
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(img(image.clone()).w(px(fw * fit)).h(px(fh * fit)).flex_none().object_fit(ObjectFit::Fill))
-                    .when(show_overlay, |el| {
-                        el.child(
-                            v_flex()
-                                .absolute()
-                                .inset_0()
-                                .gap_3()
-                                .items_center()
-                                .justify_center()
-                                .bg(gpui_kit::Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.65 })
-                                .text_color(gpui_kit::white())
-                                .child(div().px_4().child(self.status.clone()))
-                                .when(self.ended, |el| {
-                                    el.child(
-                                        Button::new("phone-reconnect").small().primary().label("Reconnect").on_click(
-                                            cx.listener(|view, _: &ClickEvent, window, cx| {
-                                                view.reconnect(window, cx);
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                    })
+                overlays(
+                    screen.flex().items_center().justify_center().child(
+                        img(image.clone()).w(px(fw * fit)).h(px(fh * fit)).flex_none().object_fit(ObjectFit::Fill),
+                    ),
+                )
+                .when(show_overlay, |el| {
+                    el.child(
+                        v_flex()
+                            .absolute()
+                            .inset_0()
+                            .gap_3()
+                            .items_center()
+                            .justify_center()
+                            .bg(gpui_kit::Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.65 })
+                            .text_color(gpui_kit::white())
+                            .child(div().px_4().child(self.status.clone()))
+                            .when(self.ended, |el| {
+                                el.child(Button::new("phone-reconnect").small().primary().label("Reconnect").on_click(
+                                    cx.listener(|view, _: &ClickEvent, window, cx| {
+                                        view.reconnect(window, cx);
+                                    }),
+                                ))
+                            }),
+                    )
+                })
             }
             None => screen.flex().items_center().justify_center().text_color(gpui_kit::white()).child(
                 v_flex().gap_3().items_center().child(div().px_4().child(self.status.clone())).when(self.ended, |el| {
@@ -1727,7 +1732,7 @@ impl crate::app::DroidApp {
         Some((options, client))
     }
 
-    /// Opens a phone window and lists it in [`DroidApp::app_windows`] until it closes.
+    /// Opens a phone window and lists it in [`crate::app::DroidApp::app_windows`] until it closes.
     fn open_registered(
         &mut self,
         options: MirrorOptions,

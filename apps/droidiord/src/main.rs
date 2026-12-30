@@ -1,10 +1,13 @@
 //! DroiDiorD: mirror, control and manage Android devices (scrcpy + adb) from a
 //! native GPUI window.
 //!
-//! Before GPUI starts, the executable may run in a helper mode instead:
+//! Before GPUI starts, the executable may run in a headless or helper mode instead:
 //!   * `--apply-update …`: put a staged update in place (see `droidiord_update::apply`).
 //!   * `--install`: copy this build into the per-user install folder and start it there.
 //!   * `--uninstall`: remove the per-user install (Settings › Apps runs this).
+//!   * `--updated`: launch flag passed by the updater helper after swapping in a new build.
+//!   * `--doctor`: run environment and device health checks and print the report.
+//!   * `--mcp [--readonly]`: serve the local JSON-RPC 2.0 MCP server over stdio.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;

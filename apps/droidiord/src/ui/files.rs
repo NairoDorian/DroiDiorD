@@ -591,7 +591,7 @@ impl DroidApp {
                 "files-quick",
                 IconName::HardDrive,
                 quick_folders,
-                dir,
+                "",
                 "Quick folders",
                 !online,
                 super::widgets::picker(cx, move |app, target_dir, window, cx| {

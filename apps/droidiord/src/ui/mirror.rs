@@ -502,12 +502,18 @@ impl DroidApp {
             .gap_1()
             .when(disabled, |el| el.opacity(0.45))
             .when(!is_switch, |el| {
+                let tip = field.tooltip();
                 el.child(
                     h_flex()
                         .gap_1()
                         .child(div().text_xs().text_color(p.text_dim).child(label))
                         .child(div().text_xs().text_color(alpha(p.text_dim, 0.6)).truncate().child(field.flag)),
                 )
+                .when(!tip.is_empty(), |el| {
+                    el.tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                })
             })
             .child(control)
             .when(is_switch, |el| el.child(div().text_xs().text_color(alpha(p.text_dim, 0.6)).child(field.flag)))

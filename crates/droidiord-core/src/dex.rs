@@ -297,11 +297,12 @@ pub async fn is_samsung_oneui(core: &Core, serial: &str) -> bool {
 /// Watch a window until it closes, so the taskbar updates at once when the
 /// user closes it with MOD+q or the OS close button.
 fn spawn_exit_watcher(core: Core, id: String) {
-    tokio::spawn(async move {
+    let watcher_core = core.clone();
+    core.spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let exited = {
-                let Ok(mut map) = core.state().dex.lock() else { return };
+                let Ok(mut map) = watcher_core.state().dex.lock() else { return };
                 match map.get_mut(&id) {
                     Some(s) => match s.child.try_wait() {
                         Ok(None) => false,
@@ -314,7 +315,7 @@ fn spawn_exit_watcher(core: Core, id: String) {
                 }
             };
             if exited {
-                core.emit(CoreEvent::DexChanged);
+                watcher_core.emit(CoreEvent::DexChanged);
                 return;
             }
         }
@@ -339,7 +340,13 @@ pub async fn launch_app(core: &Core, params: DexLaunch) -> Result<String> {
                 map.values().any(|s| s.serial == params.serial)
             })
             .unwrap_or(false);
-        has_mirror || has_dex
+        let has_mic = core
+            .state()
+            .mic
+            .lock()
+            .map(|m| m.pid.is_some() && m.serial.as_deref() == Some(params.serial.as_str()))
+            .unwrap_or(false);
+        has_mirror || has_dex || has_mic
     };
 
     let (w, h) = sanitize_dimensions(params.width, params.height);

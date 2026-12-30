@@ -1,4 +1,4 @@
-# The release lanes (design from NodeVibeCode's Noodle):
+# Release lanes:
 #   dev      every main commit whose ci passed   -> release tag lane-dev (rolling, pre-release)
 #   nightly  03:00 UTC daily                     -> lane-nightly
 #   weekly   Mondays 03:30 UTC                   -> lane-weekly
@@ -88,7 +88,7 @@ jobs:
           commit=$(jq -r .commit "$manifest" | tr -d '\r')
           time=$(jq -r .time "$manifest" | tr -d '\r')
           for file in $(jq -r '.assets[].file' "$manifest" | tr -d '\r'); do
-            cargo xtask release-sign "$out/$file" --lane "$LANE" --commit "$commit" --time "$time"
+            ./target/debug/xtask.exe release-sign "$out/$file" --lane "$LANE" --commit "$commit" --time "$time"
           done
       - name: Publish
         env:

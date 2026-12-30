@@ -28,7 +28,7 @@ pub fn env(suffix: &str) -> String {
     format!("{ENV_PREFIX}_{suffix}")
 }
 
-/// The value of [`env`]`(suffix)`, if set and not empty.
+/// The value of [`env()`]`(suffix)`, if set and not empty.
 pub fn env_var(suffix: &str) -> Option<String> {
     std::env::var(env(suffix)).ok().filter(|v| !v.trim().is_empty())
 }

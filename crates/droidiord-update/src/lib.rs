@@ -1,7 +1,6 @@
 //! DroiDiorD self-update and install. No UI code lives here.
 //!
-//! Design taken from the cousin project NodeVibeCode (its decisions D-78 and
-//! D-82), scaled to this app:
+//! Design overview:
 //!
 //! * **Lanes** are release channels: `dev` (every green commit), `nightly`,
 //!   `weekly`, `stable`. A build is stamped with its lane at compile time

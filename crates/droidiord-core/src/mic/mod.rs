@@ -278,6 +278,9 @@ pub fn virtual_mic_status(core: &Core) -> sar::VirtualMicStatus {
 
 /// Serializes create/stop/rename/shutdown operations on the exclusive SAR control handle.
 static SAR_LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Monotonic counter incremented on every `start_stream` / `stop_stream` / `shutdown`
+/// so a slow SAR startup never spawns a stray `scrcpy` after Stop was pressed.
+static MIC_STREAM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Creates (or replaces) the SAR virtual microphone endpoint with `name`, `format`, and `dsp`.
 /// Blocking: always invoke from a worker thread (`Core::spawn_blocking`).
@@ -301,12 +304,6 @@ pub fn create_virtual_mic_with_options(
     }
     core.emit(CoreEvent::VirtualMicChanged(status.clone()));
     Ok(status)
-}
-
-/// Creates (or replaces) the SAR virtual microphone endpoint with `name` (default format & DSP).
-#[allow(dead_code)]
-pub fn create_virtual_mic(core: &Core, name: &str) -> Result<sar::VirtualMicStatus> {
-    create_virtual_mic_with_options(core, name, sar::SarFormat::default(), sar::SarDspSettings::default())
 }
 
 /// Stops and removes the active SAR virtual microphone endpoint.
@@ -356,12 +353,6 @@ pub fn rename_virtual_mic_with_options(
         }
     }
     Ok(status)
-}
-
-/// Live-renames the Windows virtual microphone using default format and DSP settings.
-#[allow(dead_code)]
-pub fn rename_virtual_mic(core: &Core, new_name: &str) -> Result<sar::VirtualMicStatus> {
-    rename_virtual_mic_with_options(core, new_name, sar::SarFormat::default(), sar::SarDspSettings::default())
 }
 
 /// Pushes gain, noise gate, and mute atomically to the active SAR transport loop.
@@ -461,6 +452,7 @@ fn spawn_exit_watcher(core: Core, generation: u64) {
 /// SAR virtual microphone is active and routing the stream straight into its loopback endpoint.
 pub async fn start_stream(core: &Core, serial: Option<String>, cfg: MicConfig) -> Result<u32> {
     stop_stream(core);
+    let req_gen = MIC_STREAM_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let bin = resolve_binary("scrcpy", None).ok_or(Error::BinaryNotFound)?;
     let bin_str = bin.display().to_string();
 
@@ -471,10 +463,13 @@ pub async fn start_stream(core: &Core, serial: Option<String>, cfg: MicConfig) -
             .map_err(|e| Error::other(format!("SAR probe task failed: {e}")))?;
         if sar_ready {
             let wanted = sar::sanitize_endpoint_name(&cfg.virtual_mic_name);
+            let fmt = cfg.sar_format().normalized();
+            let dsp = cfg.sar_dsp();
             let existing_pb = core.state().mic.lock().ok().and_then(|m| {
                 m.sar.as_ref().and_then(|bridge| {
                     let name = bridge.mic_name();
-                    if wanted.is_empty() || name.eq_ignore_ascii_case(&wanted) {
+                    if (wanted.is_empty() || name.eq_ignore_ascii_case(&wanted)) && bridge.format() == fmt {
+                        bridge.set_dsp(dsp);
                         Some(bridge.playback_name().to_string())
                     } else {
                         None
@@ -485,8 +480,6 @@ pub async fn start_stream(core: &Core, serial: Option<String>, cfg: MicConfig) -
                 Some(pb) => Some(pb),
                 None => {
                     let mic_name = if wanted.is_empty() { sar::default_virtual_mic_name() } else { wanted };
-                    let fmt = cfg.sar_format();
-                    let dsp = cfg.sar_dsp();
                     let core_c = core.clone();
                     let status = core
                         .spawn_blocking(move || create_virtual_mic_with_options(&core_c, &mic_name, fmt, dsp))
@@ -502,9 +495,17 @@ pub async fn start_stream(core: &Core, serial: Option<String>, cfg: MicConfig) -
         cfg.output_device.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
     };
 
+    if MIC_STREAM_GEN.load(std::sync::atomic::Ordering::Acquire) != req_gen {
+        return Err(Error::other("mic stream start was cancelled or superseded"));
+    }
+
     let args = build_mic_args(serial.as_deref(), &cfg);
-    let mut child =
-        crate::process::scrcpy_command(&bin_str).args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = crate::process::scrcpy_command(&bin_str)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
     tie_child(&child);
     let pid = child.id().ok_or_else(|| Error::other("scrcpy mic process did not report a PID"))?;
 
@@ -542,6 +543,7 @@ pub async fn start_stream(core: &Core, serial: Option<String>, cfg: MicConfig) -
 
 /// Stops the active microphone / audio `scrcpy` stream and cleans up registry overrides.
 pub fn stop_stream(core: &Core) {
+    MIC_STREAM_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let old = core.state().mic.lock().ok().and_then(|mut m| {
         m.pid = None;
         m.serial = None;
@@ -586,6 +588,7 @@ pub fn route_running_output(core: &Core, device_name: &str) -> bool {
 
 /// Full shutdown cleanup: kills mic child, deletes registry routing overrides, tears down SAR.
 pub fn shutdown(core: &Core) {
+    MIC_STREAM_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let _guard = SAR_LIFECYCLE.lock().ok();
     let (child, sar_bridge) = core
         .state()

@@ -1,7 +1,7 @@
 # Mirror engine research notes (scrcpy protocol, H.264 decode, GPUI paint, input)
 
 Date: 2026-12-21. Read-only survey. Paths are relative to `SRCPY_GUI_OMEGA/repos/` unless they are absolute.
-`R:` = `C:\Users\Z\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\`.
+`R:` = `~/.cargo/registry/src/index.crates.io-*/`.
 
 **Warning: repo version.** `repos/scrcpy` HEAD is now tag **v5.1**: `meson.build:2` says `version: '5.1'`, and
 `server/build.gradle:12-13` says `versionName "5.1"`. For that reason, every scrcpy citation marked `@5.0.1` was

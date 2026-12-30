@@ -1,7 +1,7 @@
 //! Native OS Window Orchestrator for Simulated DeX (`scrcpy` virtual windows).
 //!
 //! Each Android app launched from the Simulated DeX Desktop Shell runs in its
-//! own hardware-decoded `scrcpy 5.0.1` SDL3 window. This module binds each
+//! own hardware-decoded `scrcpy` SDL3 window. This module binds each
 //! `scrcpy` child process PID to its native OS window handle (`HWND` on Windows)
 //! so the DeX Taskbar and Window Tiler can:
 //!   * Focus / restore a specific app window when clicked in the DeX Taskbar
@@ -65,7 +65,6 @@ mod imp {
         fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: UINT) -> BOOL;
         fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
         fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
-        fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
         fn SetLayeredWindowAttributes(hwnd: HWND, crKey: DWORD, bAlpha: u8, dwFlags: DWORD) -> BOOL;
         fn SystemParametersInfoW(uiAction: UINT, uiParam: UINT, pvParam: *mut c_void, fWinIni: UINT) -> BOOL;
     }
@@ -97,12 +96,6 @@ mod imp {
             EnumWindows(enum_windows_cb, &mut ctx as *mut SearchCtx as LPARAM);
         }
         if ctx.found_hwnd != 0 { Some(ctx.found_hwnd) } else { None }
-    }
-
-    pub fn allow_set_foreground_any() {
-        unsafe {
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-        }
     }
 
     pub fn focus_pid(pid: u32) -> bool {
@@ -170,7 +163,18 @@ mod imp {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             if alpha == u8::MAX {
                 let _ = SetLayeredWindowAttributes(hwnd, 0, u8::MAX, LWA_ALPHA);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
+                if ex & WS_EX_TRANSPARENT == 0 {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
                 true
             } else {
                 if ex & WS_EX_LAYERED == 0 {
@@ -210,18 +214,6 @@ mod imp {
         }
     }
 
-    pub fn get_window_rect_pid(pid: u32) -> Option<(i32, i32, i32, i32)> {
-        let hwnd = find_hwnd_for_pid(pid)?;
-        let mut rect = RECT::default();
-        let ok = unsafe { GetWindowRect(hwnd, &mut rect) };
-        (ok != 0 && rect.right > rect.left && rect.bottom > rect.top).then_some((
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-        ))
-    }
-
     pub fn work_area() -> (i32, i32, i32, i32) {
         let mut rect = RECT::default();
         let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect as *mut RECT as *mut c_void, 0) };
@@ -235,7 +227,6 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    pub fn allow_set_foreground_any() {}
     pub fn focus_pid(_pid: u32) -> bool {
         false
     }
@@ -258,17 +249,14 @@ mod imp {
     pub fn set_click_through(_hwnd: isize, _on: bool, _alpha: u8, _restore_topmost: bool) -> bool {
         false
     }
-    pub fn get_window_rect_pid(_pid: u32) -> Option<(i32, i32, i32, i32)> {
-        None
-    }
     pub fn work_area() -> (i32, i32, i32, i32) {
         (0, 0, 1920, 1040)
     }
 }
 
 pub use imp::{
-    allow_set_foreground_any, focus_pid, get_window_rect_pid, in_front, minimize_pid, set_always_on_top,
-    set_bounds_pid, set_click_through, set_opacity, set_shown, work_area,
+    focus_pid, in_front, minimize_pid, set_always_on_top, set_bounds_pid, set_click_through, set_opacity, set_shown,
+    work_area,
 };
 
 /// Arrange a slice of running `scrcpy` PIDs according to `layout`:

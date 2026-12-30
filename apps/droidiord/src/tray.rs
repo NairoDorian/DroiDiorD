@@ -1,8 +1,8 @@
 //! The tray icon: show or hide the window, mirror a device, quit. Windows only so far.
 //!
-//! Built like NodeVibeCode's Noodle tray: each click becomes a [`TrayAction`] sent through a
-//! channel (the app wakes on it, nothing polls), and [`Tray::apply`] touches the native menu only
-//! for what changed since the last state shown.
+//! Each click becomes a [`TrayAction`] sent through a channel (the app wakes on it,
+//! nothing polls), and [`Tray::apply`] touches the native menu only for what changed
+//! since the last state shown.
 
 use tokio::sync::mpsc::UnboundedSender;
 

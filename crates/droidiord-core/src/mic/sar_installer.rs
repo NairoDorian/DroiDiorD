@@ -317,7 +317,11 @@ pub async fn ensure_pinned_sar_msi(dest_dir: &Path, on_progress: impl Fn(&str, u
     };
     let mut bytes = Vec::with_capacity((total as usize).min(4 * 1024 * 1024));
     let mut last_percent = 0u8;
-    while let Some(chunk) = response.chunk().await.map_err(|e| Error::Other(format!("SAR download: {e}")))? {
+    while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(30), response.chunk())
+        .await
+        .map_err(|_| Error::other("SAR download timed out"))?
+        .map_err(|e| Error::Other(format!("SAR download: {e}")))?
+    {
         bytes.extend_from_slice(&chunk);
         if bytes.len() as u64 > MAX_SAR_MSI_BYTES {
             return Err(Error::other("SAR download exceeded the size limit"));

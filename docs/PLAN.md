@@ -6,7 +6,7 @@ Started 2026-12-11.
 
 - **UI**: GPUI through `gpui-kit = "=1.2.0"` only (official `gpui 0.3.0` + `gpui-component 1.2.0`). Pinned
   exactly; GPUI moves only with gpui-kit (NodeVibeCode D-13).
-- **Layering**: `droidiord-core` (no UI) and `droidiord-update` (no UI) below `apps/droidiord` (GPUI).
+- **Layering**: `droidiord-core`, `droidiord-update`, `droidiord-mirror`, and `brand` (all UI-free) below `apps/droidiord` (GPUI).
 - **One root view** (`DroidApp`) whose render code is split across `ui/*` modules; child entities only
   for kit text inputs. The backend owns a 2-thread tokio runtime (`Core::spawn`); the UI awaits its
   `JoinHandle`s from GPUI tasks and drains one `CoreEvent` channel (replaces Tauri events).
@@ -28,12 +28,22 @@ Started 2026-12-11.
   control message the desktop needs (tests ported from upstream's byte tests). The app draws
   frames in its own windows (`apps/droidiord/src/phone_window.rs`); app windows run on a
   `new_display` with `flex_display`, and resizing the window resizes the display
-  (`ResizeDisplay` then `ResetVideo`, 250 ms settle, sides capped at 4096). scrcpy.exe remains the
-  engine for the classic mirror, recording and audio.
+  (`ResizeDisplay` then `ResetVideo`, 250 ms settle, sides capped at 4096). `droidiord-mirror` also
+  includes built-in 48 kHz stereo WASAPI raw PCM audio (`src/audio.rs`); `scrcpy.exe` remains the
+  engine for the classic mirror, recording, and dedicated Audio / Mic streaming.
 - **The name is temporary (2026-12-22)**: every name-derived identity comes from `crates/brand`;
   see `docs/RENAME.md`.
 
-## Status (2026-12-22)
+## Status (2026-12-30)
+
+| Part | State |
+|---|---|
+| `droidiord-mirror` | Protocol, decoder, session, and built-in 48 kHz WASAPI audio with drift resampling, decoder parking, stall watchdog, and clean socket teardown. |
+| Built-in windows | `PhoneWindow`s and Desktop Mode panes: touch/keys/wheel/pinch zoom, clipboard, OCR (`Alt+C`/`Alt+R`), gaming keymapper (`Alt+K`), touch macro recorder/replay, Ghost click-through mode (`Ctrl+Alt+Shift+G`), screen-off, always-on-top & opacity. |
+| Audio / Mic & SAR | Dedicated `scrcpy` audio streaming tab (`Tab::Audio`, `Ctrl+6`) + pinned, bundled `Synchronous Audio Router v0.14.0` MSI for Windows x64 offline install, live rename, DSP (gain/gate/mute), and 16-segment peak/RMS VU meter. |
+| Gates & deps | `nightly-2026-12-30`, `gpui-kit =1.2.0` (`gpui 0.3.0`), `windows 0.101.0`, `tray-icon 0.29.0`, `scrcpy 5.2`. |
+
+## Status (2026-12-22, historical baseline)
 
 | Part | State |
 |---|---|
@@ -67,7 +77,7 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
    frames until a key frame. Prepend config to key frames as scrcpy 5.1 does.
 3. Add `SCAN_FILE` (22) to `proto` (used after pushing media files).
 
-**B. DeX desktop on the built-in engine**
+**B. DeX desktop on the built-in engine** — done 2026-12-22
 1. Registry of open built-in windows in `DroidApp` (serial, package, label, window handle): the
    Desktop taskbar lists them, clicking focuses, closing stops the session.
 2. Setting "App window engine: built-in / scrcpy.exe" (default built-in); the Desktop, Apps and
@@ -75,15 +85,14 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 3. Remember each app window's size per package; reopen windows after a reconnect.
 4. "Running on this display": parse `dumpsys activity activities` (`Display #N` blocks).
 
-**C. Phone integration without an APK** (new core module per feature, polled over adb)
+**C. Phone integration without an APK** (new core module per feature, polled over adb) — done 2026-12-22
 1. Notification center: `dumpsys notification --noredact` parser (see `another`), new-item toasts,
    "Open" launches the app in a built-in window.
 2. Media island: `dumpsys media_session` parser (package, state, title, artist); controls by media
    keycodes; volume by `cmd media_session volume --stream 3 --set N`.
 3. Quick settings: Wi-Fi, mobile data, Bluetooth, airplane, rotation, location, DND, brightness,
    volume, each read with `settings get` / `dumpsys` and set with `svc` / `cmd` / `settings put`.
-4. File manager: `ls -la` parser, browse, pull, push queue with progress, delete, rename (all but the push
-   queue done 2026-12-22).
+4. File manager: `ls -la` parser, browse, pull, push queue with progress, delete, rename.
 
 **D. Desktop polish**
 1. Global hotkeys (`RegisterHotKey` on a backend thread with its own message loop; AGENTS.md rule 6) — done
@@ -100,7 +109,7 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - D3D11 zero-copy NV12 decode & GPU conversion + oldest-first frame pacing.
 - Keymap Studio (QtScrcpy JSON); phone-as-webcam (`IMFVirtualCamera`).
 - Optional iOS 27+ support via pure-Rust `idevice` (MIT).
-- Completed in 2026-12-30: built-in WASAPI audio with smooth ±0.5% drift resampling, synced wall tap, virtualized `uniform_list` live logcat viewer, scrolling screenshot stitcher, Ghost click-through mode (`Ctrl+Alt+Shift+G`), Work Profile / multi-user app picker, live FPS/resolution telemetry, local stdio MCP server (`--mcp [--readonly]`, 23 tools), off-screen decoder parking, automatic `SCAN_FILE` media indexing, built-in gaming keymapper (`Alt+K` + WASD/tap/swipe HUD), touch macro recorder + fleet replay, live CPU/RAM/mA profiler sparkline, broadcast clipboard & auto-refresh wall previews, `Ctrl+Alt+Shift+N` global device switcher, and `scrcpy.exe` DeX auto-reconnect.
+- Completed in 2026-12-30: built-in WASAPI audio with smooth ±0.5% drift resampling, synced wall tap, virtualized `uniform_list` live logcat viewer, scrolling screenshot stitcher, Ghost click-through mode (`Ctrl+Alt+Shift+G`), Work Profile / multi-user app picker, live FPS/resolution telemetry, local stdio MCP server (`--mcp [--readonly]`, 25 tools), off-screen decoder parking, automatic `SCAN_FILE` media indexing, built-in gaming keymapper (`Alt+K` + WASD/tap/swipe HUD), touch macro recorder + fleet replay, live CPU/RAM/mA profiler sparkline, broadcast clipboard & auto-refresh wall previews, `Ctrl+Alt+Shift+N` global device switcher, `scrcpy.exe` DeX auto-reconnect, Audio / Mic tab with pinned bundled SAR `v0.14.0` virtual mic driver, and `scrcpy 5.2` auto-update + custom path picker.
 
 - adb host protocol instead of process spawns.
 
@@ -669,7 +678,7 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   Windows Volume Mixer launcher, Command Palette actions, `--doctor` SAR check, and MCP tools
   `get_mic_status` (read-only) + `configure_mic` (mutating; 15 read-only / 25 total).
 
-## Progress 2026-12-30 (SAR v0.14.0 Auto-Installer/DSP/VU Meter & scrcpy Auto-Update/Path Picker)
+## Progress 2026-12-30 (SAR v0.14.0 Auto-Installer/DSP/VU Meter & scrcpy Auto-Update/Path Picker) *(SAR auto-update superseded by pinned/bundled model below)*
 - **SAR v0.14.0 alignment & auto-installer** (`crates/droidiord-core/src/mic/sar_installer.rs`,
   `paths.rs`, `events.rs`): detects installed SAR version via Windows Uninstall registry, checks latest
   `eiz/SynchronousAudioRouter` release (`v0.14.0`, WHCP-signed, Secure Boot compatible, MIT Rust kernel
@@ -719,3 +728,28 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - **Maintainer-only tracking**: added `cargo xtask deps [--strict]` (also called advisory from
   `cargo xtask bump`) and weekly `.github/workflows/deps-check.yml` so maintainers spot new SAR releases
   without interrupting end users.
+
+## Progress 2026-12-30 (Full Audit, Bug/Leak Fixes, Rustdoc, Workflows & Hygiene Pass)
+- **Mirror & update fixes**: RAII COM guard + silent-frame flush + clamped jitter target in
+  `droidiord-mirror/src/audio.rs`; audio socket teardown, parked-feed P-frame guard, and hidden-pane
+  watchdog guard in `session.rs`; `refresh_registration()` + `.previous.<pid>` fallback + cross-platform
+  test paths in `droidiord-update`.
+- **Core fixes & security hardening**: RAII COM guard in `ocr.rs`; SAR register alignment/bounds checks,
+  `endpoint_count` cap, modulo `old_pos`, and stereo-to-mono i32 averaging in `mic/sar.rs`;
+  `MIC_STREAM_GEN` cancellation race guard and format-aware bridge reuse in `mic/mod.rs`; 30 s chunk
+  timeouts and rename retry in `binaries.rs`/`sar_installer.rs`; quote-aware XML tag scanner, fail-closed
+  multi-display foreground safety check, case-insensitive logcat level parsing, finite numeric guards,
+  and non-blocking stdio in `mcp.rs`; scroll-stitcher `last_bottom_bar` & blank-top fixes in
+  `scroll_shot.rs`; `plan_replay` (`NaN`, long-press, orphan UP, key delay) in `macros.rs`; opposing
+  stick lift in `keymap.rs`; `Override size:` preference in `device.rs`; plus `system.rs`, `discovery.rs`,
+  `adb.rs`, `files.rs`, `reconnect.rs`, `dex_wm.rs`, `dex.rs`, `session.rs`, and dead-code/rustdoc cleanup.
+- **UI & app shell fixes**: fixed `PhoneWindow` overlay z-order (drawn above video frame) and mute
+  restoration on reconnect; fixed Command Palette sidebar double-toggle and desktop-mode focus steal;
+  fixed Audio / Mic auto-load (`audio_env_loaded`), inverted Peak/RMS VU meter, live `mic_serial` display,
+  and `SliderEvent::Release` persistence; fixed taskbar `"Focus window"` duplicate launches, floating
+  taskbar work area, focused pane 2 px stripe overflow, Escape dismissal, Settings duplicate shortcuts,
+  Device Wall letterboxed Sync tap mapping, and desktop-mode online guard.
+- **Tooling, workflows & docs**: removed unused `sha2` from `xtask`, raised `MIN_TESTS`, bailed on unknown
+  `xtask` commands, fixed Windows `core.hooksPath` case sensitivity, hardened `.github/workflows/deps-check.yml`,
+  removed `cargo build` from `lanes.yml`'s `Sign` step, updated `.gitignore`/`.gitattributes`/configs/docs,
+  normalized CRLF→LF, removed empty `assets/`, and redacted local paths from research notes.

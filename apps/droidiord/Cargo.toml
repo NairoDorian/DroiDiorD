@@ -29,7 +29,7 @@ directories.workspace = true
 raw-window-handle = "0.6.2"
 
 [target.'cfg(windows)'.dependencies]
-# The tray icon and its menu (muda), as NodeVibeCode's Noodle uses it. No default features: they are Linux's.
+# The tray icon and its menu (muda). No default features: they are Linux's.
 tray-icon = { version = "0.29.0", default-features = false }
 
 [dev-dependencies]
@@ -40,5 +40,5 @@ workspace = true
 
 [build-dependencies]
 brand.workspace = true
-# Compiles the Windows icon and version resource (as NodeVibeCode's Noodle does).
+# Compiles the Windows icon and version resource.
 embed-resource = "3.0.12"

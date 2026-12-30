@@ -33,6 +33,7 @@ mod imp {
 
     type SetDefaultEndpointFn = unsafe extern "system" fn(*mut c_void, u32, i32, i32, *mut c_void) -> i32;
 
+    #[link(name = "runtimeobject")]
     unsafe extern "system" {
         fn RoGetActivationFactory(
             activatable_class_id: *mut c_void,

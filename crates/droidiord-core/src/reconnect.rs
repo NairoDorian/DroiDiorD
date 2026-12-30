@@ -53,11 +53,24 @@ impl ReconnectSchedule {
     }
 
     /// Wait for `serial` to come back, then relaunch its `scrcpy.exe` DeX windows.
+    /// Appends to any launches already queued for `serial` rather than overwriting them.
     pub fn schedule_dex(&mut self, serial: &str, launches: Vec<DexLaunch>, now: Instant) {
         if launches.is_empty() {
             return;
         }
-        self.dex_pending.insert(serial.to_string(), PendingDex { launches, since: now, saw_absent: false });
+        match self.dex_pending.get_mut(serial) {
+            Some(existing) => {
+                for launch in launches {
+                    if !existing.launches.iter().any(|l| l.package == launch.package) {
+                        existing.launches.push(launch);
+                    }
+                }
+                existing.since = now;
+            }
+            None => {
+                self.dex_pending.insert(serial.to_string(), PendingDex { launches, since: now, saw_absent: false });
+            }
+        }
     }
 
     pub fn cancel(&mut self, serial: &str) {
@@ -91,6 +104,7 @@ impl ReconnectSchedule {
                 continue;
             };
             if !device.is_online() {
+                pending.saw_absent = true;
                 continue;
             }
             if !pending.saw_absent && now.duration_since(pending.since) < DEBOUNCE {
@@ -114,6 +128,7 @@ impl ReconnectSchedule {
                 continue;
             };
             if !device.is_online() {
+                pending.saw_absent = true;
                 continue;
             }
             if !pending.saw_absent && now.duration_since(pending.since) < DEBOUNCE {
@@ -126,7 +141,11 @@ impl ReconnectSchedule {
             self.dex_pending.remove(&serial);
         }
 
-        actions.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        actions.sort_by_key(|a| match a {
+            ReconnectAction::GaveUp { serial } => (0u8, serial.clone()),
+            ReconnectAction::Restart { serial, .. } => (1u8, serial.clone()),
+            ReconnectAction::RestartDex { serial, .. } => (2u8, serial.clone()),
+        });
         actions
     }
 }

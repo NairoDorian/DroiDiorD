@@ -141,10 +141,6 @@ impl Store {
         Ok(presets)
     }
 
-    pub fn preset(&self, id: &str) -> Result<Option<Preset>> {
-        Ok(self.presets()?.into_iter().find(|p| p.id == id))
-    }
-
     /// Insert or update a preset with its own id without triggering `ON DELETE SET NULL`
     /// on `device_profiles.default_preset_id`.
     pub fn insert_preset(&self, preset: &Preset) -> Result<()> {

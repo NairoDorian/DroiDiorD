@@ -6,8 +6,8 @@
    `~/.cargo/registry/src/index.crates.io-*/gpui-0.3.0`, `gpui-component-1.2.0`,
    `gpui-base-1.2.0` or `gpui-kit-1.2.0` before using it. `../repos/gpui-kit/skills/gpui-kit/`
    holds the kit's own usage guides.
-3. **Layering**: `droidiord-core` and `droidiord-update` never depend on GPUI. Only
-   `apps/droidiord` does.
+3. **Layering**: `droidiord-core`, `droidiord-update`, `droidiord-mirror`, and `brand` never depend
+   on GPUI. Only `apps/droidiord` does.
 4. **Render helpers** that take `window` / `cx` and return `impl IntoElement` must say
    `+ use<>` (edition 2024 otherwise captures the `&mut` borrows), or return `AnyElement`.
 5. **Keep render functions small.** In debug builds one huge builder chain needed a ~580 KB stack

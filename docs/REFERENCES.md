@@ -6,8 +6,7 @@ Paths below are relative to that folder.
 ## Version facts
 
 - Upstream scrcpy in `scrcpy/` is **5.0.1** (`scrcpy/meson.build:2`); control message types run 0–22.
-- gpui-kit 0.13 pins GPUI 0.3 (gpui-pre 0.3.16). Sentinel, tv-assistant and LogAnalysis use gpui 0.2.2,
-  rarebox_next gpui-pre 0.3.6, Argus gpui-kit 0.12 — their GPUI calls need translating.
+- gpui-kit 0.13 pinned GPUI 0.3 (`gpui-pre 0.3.16`) at the 2026-12-11 baseline; as of 2026-12-30, the workspace runs **`gpui-kit 1.2.0`** (official **`gpui 0.3.0`**). Sentinel, tv-assistant and LogAnalysis use gpui 0.2.2, rarebox_next gpui-pre 0.3.6, Argus gpui-kit 0.12 — their GPUI calls need translating.
 - The scrcpy protocol changed at v4: the frame size moved from the codec header into a SESSION packet.
 
 ## The twelve lessons, ranked

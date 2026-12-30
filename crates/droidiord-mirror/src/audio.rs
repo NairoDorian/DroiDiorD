@@ -60,7 +60,6 @@ pub struct AudioJitterQueue {
     target_bytes: usize,
     max_bytes: usize,
     frac_pos: f64,
-    last_frame: [i16; 2],
 }
 
 impl Default for AudioJitterQueue {
@@ -72,13 +71,13 @@ impl Default for AudioJitterQueue {
 impl AudioJitterQueue {
     pub fn new(target_bytes: usize, max_bytes: usize) -> Self {
         let aligned_max = max_bytes.max(BYTES_PER_FRAME) - (max_bytes.max(BYTES_PER_FRAME) % BYTES_PER_FRAME);
+        let aligned_target = (target_bytes - (target_bytes % BYTES_PER_FRAME)).min(aligned_max);
         Self {
             buf: VecDeque::with_capacity(aligned_max / BYTES_PER_FRAME),
             primed: false,
-            target_bytes: target_bytes - (target_bytes % BYTES_PER_FRAME),
+            target_bytes: aligned_target,
             max_bytes: aligned_max,
             frac_pos: 0.0,
-            last_frame: [0, 0],
         }
     }
 
@@ -145,7 +144,6 @@ impl AudioJitterQueue {
             let take = out_frames.min(self.buf.len());
             for i in 0..take {
                 if let Some(frame) = self.buf.pop_front() {
-                    self.last_frame = frame;
                     let off = i * BYTES_PER_FRAME;
                     out[off..off + 2].copy_from_slice(&frame[0].to_le_bytes());
                     out[off + 2..off + 4].copy_from_slice(&frame[1].to_le_bytes());
@@ -176,7 +174,7 @@ impl AudioJitterQueue {
 
             self.frac_pos += rate;
             while self.frac_pos >= 1.0 && !self.buf.is_empty() {
-                self.last_frame = self.buf.pop_front().unwrap_or(self.last_frame);
+                let _ = self.buf.pop_front();
                 self.frac_pos -= 1.0;
             }
             if self.buf.is_empty() {
@@ -191,7 +189,6 @@ impl AudioJitterQueue {
         self.buf.clear();
         self.primed = false;
         self.frac_pos = 0.0;
-        self.last_frame = [0, 0];
     }
 }
 
@@ -295,14 +292,15 @@ fn wasapi_playback_loop(
 ) -> Result<(), String> {
     use std::time::Duration;
     use windows::Win32::Media::Audio::{
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX,
-        eConsole, eRender,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
     };
-    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 
+    // Declared before every COM interface so they release before CoUninitialize().
+    let _com = crate::decode::init_com_thread();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
         let device =
@@ -345,6 +343,12 @@ fn wasapi_playback_loop(
                 queue.lock().ok().map(|mut q| q.pop_into(&mut scratch[..want_bytes])).unwrap_or(0)
             };
             if filled == 0 {
+                // Feed silent frames during mute/underrun so the shared-mode engine never stalls.
+                if render.GetBuffer(avail).is_ok() {
+                    let _ = render.ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                } else {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
@@ -430,5 +434,15 @@ mod tests {
         let exact = vec![0u8; 1024];
         q.push(&exact);
         assert_eq!(q.current_rate(), 1.0);
+    }
+
+    #[test]
+    fn jitter_queue_clamps_target_to_max_and_primes() {
+        let mut q = AudioJitterQueue::new(10_000, 1_000);
+        assert!(q.target_bytes <= q.max_bytes);
+        let fill = vec![42u8; q.max_bytes];
+        q.push(&fill);
+        let mut out = vec![0u8; 16];
+        assert_eq!(q.pop_into(&mut out), 16);
     }
 }

@@ -11,7 +11,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Side, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui_kit::{AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Styled, div, px};
 
 impl DroidApp {
     /// Mute / Unmute icon toggle button for one app.
@@ -54,8 +54,7 @@ impl DroidApp {
         let p = theme::palette(cx);
         let pkg = app.package_name.clone();
         let label = app.label.clone();
-        let pinned = self.shell.is_pinned(&pkg)
-            || self.shell.grid_items.iter().any(|i| i.package_name.as_deref() == Some(pkg.as_str()));
+        let on_taskbar = self.shell.is_pinned(&pkg);
         let (m_pkg, w_pkg, w_label, pin_pkg, pin_label) =
             (pkg.clone(), pkg.clone(), label.clone(), pkg.clone(), label.clone());
         let weak = cx.entity().downgrade();
@@ -117,19 +116,19 @@ impl DroidApp {
                         Button::new(gpui_kit::ElementId::Name(format!("a-pin-{pkg}").into()))
                             .xsmall()
                             .ghost()
-                            .toggled(pinned)
-                            .icon(if pinned { IconName::PinOff } else { IconName::Pin })
-                            .tooltip(if pinned { "Unpin from taskbar" } else { "Pin to desktop & taskbar" })
+                            .toggled(on_taskbar)
+                            .icon(if on_taskbar { IconName::PinOff } else { IconName::Pin })
+                            .tooltip(if on_taskbar { "Unpin from taskbar" } else { "Pin to desktop & taskbar" })
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                if pinned {
+                                if on_taskbar {
                                     this.shell.toggle_pin(&pin_pkg);
                                     this.save_shell();
-                                    this.info(window, cx, format!("Updated taskbar pin for {pin_label}"));
+                                    this.info(window, cx, format!("Unpinned {pin_label} from taskbar"));
                                 } else {
                                     this.shell.pin_to_desktop(&pin_pkg, &pin_label);
                                     this.shell.ensure_pinned(&pin_pkg);
                                     this.save_shell();
-                                    this.success(window, cx, format!("Pinned {pin_label} to the desktop"));
+                                    this.success(window, cx, format!("Pinned {pin_label} to desktop & taskbar"));
                                 }
                             })),
                     )
@@ -321,8 +320,7 @@ impl DroidApp {
             .into_any_element()
     }
 
-    pub(crate) fn render_apps(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let _ = window;
+    pub(crate) fn render_apps(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         if let Some(empty) = self.when_no_device(cx) {
             return empty;
         }
@@ -412,6 +410,9 @@ impl DroidApp {
             })
             .when(loading, |el| el.child(hint(&p, "Reading installed packages over adb…")))
             .when(loaded && !loading && count == 0, |el| el.child(hint(&p, "No apps match your search.")))
+            .when(count > 400, |el| {
+                el.child(hint(&p, format!("Showing the first 400 of {count} apps — use search to narrow down.")))
+            })
             .child(grid)
             .into_any_element()
     }

@@ -205,15 +205,26 @@ pub fn parse_resolution(text: &str) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Physical screen size in pixels (`wm size`), when the device reports it.
+/// Parses `wm size` output, preferring `Override size:` over `Physical size:`.
+pub fn parse_wm_size(text: &str) -> Option<(u32, u32)> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("Override size:"))
+        .and_then(parse_resolution)
+        .or_else(|| text.lines().find_map(|l| l.trim().strip_prefix("Physical size:")).and_then(parse_resolution))
+}
+
+/// Effective screen size in pixels (`wm size`), preferring any active override.
 pub async fn screen_size(serial: &str) -> Result<Option<(u32, u32)>> {
     let adb = require_adb()?;
     let size = adb_lossy(&adb, serial, &["shell", "wm", "size"]).await;
-    Ok(size.lines().find_map(|l| l.trim().strip_prefix("Physical size:")).and_then(parse_resolution))
+    Ok(parse_wm_size(&size))
 }
 
 /// Maps normalized `(0.0..=1.0, 0.0..=1.0)` coordinates onto each device's actual screen size and taps.
 pub async fn send_tap_normalized(serial: &str, nx: f32, ny: f32, known_res: Option<(u32, u32)>) -> Result<()> {
+    if !nx.is_finite() || !ny.is_finite() {
+        return Err(Error::other("tap coordinates must be finite numbers"));
+    }
     let (w, h) = match known_res {
         Some((w, h)) if w > 0 && h > 0 => (w, h),
         _ => screen_size(serial)
@@ -381,5 +392,7 @@ Current Battery Service state:
         assert_eq!(parse_resolution(" 1440x3120 "), Some((1440, 3120)));
         assert_eq!(parse_resolution("0x100"), None);
         assert_eq!(parse_resolution("bad"), None);
+        assert_eq!(parse_wm_size("Physical size: 1080x2400\n"), Some((1080, 2400)));
+        assert_eq!(parse_wm_size("Physical size: 1080x2400\nOverride size: 720x1600\n"), Some((720, 1600)));
     }
 }

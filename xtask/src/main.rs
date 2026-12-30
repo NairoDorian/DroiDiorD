@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo xtask setup                 auto-install: toolchain check, scrcpy + adb, git hook
-//! cargo xtask gate [--hook]         fmt --check, clippy -D warnings, tests
+//! cargo xtask gate [--hook]         rules, fmt --check, clippy -D warnings, tests
 //! cargo xtask release --lane L      build, zip, SHA-256, sign (if a key is set), <lane>.json; version 0.0.N
 //! cargo xtask release-keygen DIR    new Ed25519 release key (secret in DIR, public into the app)
 //! cargo xtask release-sign FILE --lane L --commit C --time T
@@ -77,7 +77,7 @@ fn main() -> Result<()> {
         Some("bump") => bump(),
         Some("helper") => helper(),
         Some("companion") => companion(),
-        _ => {
+        Some("help" | "--help" | "-h") | None => {
             println!(
                 "{}",
                 include_str!("main.rs")
@@ -89,6 +89,7 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Some(other) => bail!("unknown xtask command '{other}'; run `cargo xtask help` for available commands"),
     }
 }
 
@@ -292,10 +293,29 @@ fn setup() -> Result<()> {
     let repo_top =
         output("git", &["rev-parse", "--show-toplevel"]).ok_or_else(|| anyhow!("not inside a git repository"))?;
     let hooks = root().join(".githooks");
-    let relative = hooks
-        .strip_prefix(&repo_top)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| hooks.display().to_string());
+    let resolved_hooks = resolve_path(&hooks).unwrap_or_else(|_| hooks.clone());
+    let resolved_top = resolve_path(Path::new(&repo_top)).unwrap_or_else(|_| PathBuf::from(&repo_top));
+    let relative = if cfg!(windows) {
+        let h_parts: Vec<String> =
+            resolved_hooks.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        let t_parts: Vec<String> =
+            resolved_top.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        if h_parts.starts_with(&t_parts) {
+            resolved_hooks
+                .components()
+                .skip(t_parts.len())
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        } else {
+            hooks.display().to_string()
+        }
+    } else {
+        resolved_hooks
+            .strip_prefix(&resolved_top)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| hooks.display().to_string())
+    };
     match output("git", &["config", "core.hooksPath"]) {
         Some(existing) if !existing.is_empty() && existing != relative => {
             println!("    core.hooksPath is already {existing}; left unchanged (ours is {relative})");
@@ -327,7 +347,7 @@ fn stage_pinned_sar_msi() -> Result<PathBuf> {
 
 /// Fewer passing tests than this means tests were lost (filtered, cfg'd out,
 /// a module unlinked). Raise it as tests are added; never lower it silently.
-const MIN_TESTS: usize = 110;
+const MIN_TESTS: usize = 220;
 
 /// The checks every change passes. `--hook` never fails the commit: it reports.
 fn gate(hook: bool) -> Result<()> {

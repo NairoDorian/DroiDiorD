@@ -24,13 +24,17 @@ pub fn verify_or_repair_db(db_path: &Path) -> bool {
         Ok(16) if &header == b"SQLite format 3\0" => true,
         Ok(_) => {
             let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
-            let backup_name = format!("{}.corrupt.{stamp}", db_path.to_string_lossy());
-            tracing::warn!(path = %db_path.display(), backup = backup_name, "database is corrupt; moved aside");
-            let _ = std::fs::rename(db_path, &backup_name);
+            let mut backup_os = db_path.as_os_str().to_os_string();
+            backup_os.push(format!(".corrupt.{stamp}"));
+            let backup_path = std::path::PathBuf::from(&backup_os);
+            tracing::warn!(path = %db_path.display(), backup = %backup_path.display(), "database is corrupt; moved aside");
+            let _ = std::fs::rename(db_path, &backup_path);
             for suffix in ["-wal", "-shm"] {
                 let sc = sidecar(db_path, suffix);
                 if sc.exists() {
-                    let _ = std::fs::rename(&sc, format!("{backup_name}{suffix}"));
+                    let mut sc_backup = backup_os.clone();
+                    sc_backup.push(suffix);
+                    let _ = std::fs::rename(&sc, sc_backup);
                 }
             }
             false

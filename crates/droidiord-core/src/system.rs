@@ -51,10 +51,10 @@ pub async fn check_adb() -> ToolInfo {
 /// through UHID_OUTPUT (CVE-2025-34449); the floor Droidsmith enforces.
 pub const SECURITY_FLOOR: (u32, u32, u32) = (3, 3, 4);
 
-/// The first `x.y[.z]` in `text` (`"scrcpy 5.0.1 <https://…>"` → `(5, 0, 1)`).
+/// Parses `"scrcpy 5.2 <https://…>"` or `"Version 37.0.4-17106620"` into `(major, minor, patch)`.
 pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     text.split_whitespace().find_map(|token| {
-        let token = token.trim_start_matches('v');
+        let token = token.trim_start_matches('v').split('-').next()?;
         let mut parts = token.split('.');
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next()?.parse().ok()?;
@@ -78,19 +78,9 @@ pub const PLATFORM_TOOLS_FLOOR: (u32, u32, u32) = (36, 0, 2);
 /// Known-bad Platform-Tools versions (36.0.1 truncates push/pull on Windows).
 pub const PLATFORM_TOOLS_BLOCKED: &[(u32, u32, u32)] = &[(36, 0, 1)];
 
-/// Parses `"Version 37.0.1-15733141"` from `adb version` output into `(37, 0, 1)`.
+/// Parses `"Version 37.0.4-17106620"` from `adb version` output into `(37, 0, 4)`.
 pub fn parse_platform_tools_version(text: &str) -> Option<(u32, u32, u32)> {
-    text.split_whitespace().find_map(|token| {
-        let token = token.trim_start_matches('v').split('-').next()?;
-        let mut parts = token.split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        let patch = parts
-            .next()
-            .and_then(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok())
-            .unwrap_or(0);
-        Some((major, minor, patch))
-    })
+    parse_version(text)
 }
 
 pub fn is_known_bad_platform_tools(text: &str) -> bool {
@@ -242,12 +232,19 @@ pub async fn run_doctor(devices: &[crate::adb::Device]) -> Vec<DoctorCheck> {
             .is_ok_and(|r| r.is_ok())
     });
     let data_dir = crate::paths::data_dir();
-    let probe = data_dir.join(".doctor-write-probe");
-    let data_dir_writable = std::fs::create_dir_all(&data_dir).is_ok()
-        && std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
-    if data_dir_writable {
-        let _ = std::fs::remove_file(&probe);
-    }
+    let probe_dir = data_dir.clone();
+    let data_dir_writable = tokio::task::spawn_blocking(move || {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let probe = probe_dir.join(format!(".doctor-write-probe-{}-{stamp}", std::process::id()));
+        let ok = std::fs::create_dir_all(&probe_dir).is_ok()
+            && std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
+        if ok {
+            let _ = std::fs::remove_file(&probe);
+        }
+        ok
+    })
+    .await
+    .unwrap_or(false);
     #[allow(unused_mut)]
     let mut checks =
         evaluate_doctor(&scrcpy, &adb, adb_port_open, data_dir_writable, crate::portable::is_portable(), devices);
@@ -313,8 +310,10 @@ pub fn redact_diagnostics(text: &str, serials: &[String]) -> String {
     for serial in sorted {
         out = out.replace(serial, "<serial>");
     }
-    out = redact_home_prefix(&out, "C:\\Users\\", '\\', "<user>");
-    out = redact_home_prefix(&out, "C:/Users/", '/', "<user>");
+    for drive in 'A'..='Z' {
+        out = redact_home_prefix(&out, &format!("{drive}:\\Users\\"), '\\', "<user>");
+        out = redact_home_prefix(&out, &format!("{drive}:/Users/"), '/', "<user>");
+    }
     out = redact_home_prefix(&out, "/home/", '/', "<user>");
     out = redact_home_prefix(&out, "/Users/", '/', "<user>");
     redact_ipv4(&out)
@@ -372,29 +371,6 @@ fn redact_ipv4(input: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Diagnostics {
-    pub os: String,
-    pub arch: String,
-    pub portable: bool,
-    pub data_dir: String,
-    pub scrcpy: ToolInfo,
-    pub adb: ToolInfo,
-}
-
-pub async fn diagnostics() -> Diagnostics {
-    let (scrcpy, adb) = tokio::join!(check_scrcpy(), check_adb());
-    Diagnostics {
-        os: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        portable: crate::portable::is_portable(),
-        data_dir: crate::paths::data_dir().display().to_string(),
-        scrcpy,
-        adb,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CommandOutput {
     pub code: Option<i32>,
     pub stdout: String,
@@ -404,15 +380,19 @@ pub struct CommandOutput {
 /// Run `adb` or `scrcpy` from the diagnostics console. Only those two managed
 /// tools: never an arbitrary executable.
 pub async fn run_command(program: &str, args: &[String]) -> Result<CommandOutput> {
-    let bin = match program {
-        "adb" | "scrcpy" => resolve_binary(program, None),
+    let output = match program {
+        "adb" => {
+            let bin = resolve_binary("adb", None).ok_or(Error::AdbNotFound)?;
+            tokio_command(&bin.display().to_string()).args(args).output().await?
+        }
+        "scrcpy" => {
+            let bin = resolve_binary("scrcpy", None).ok_or(Error::BinaryNotFound)?;
+            crate::process::scrcpy_command(&bin.display().to_string()).args(args).output().await?
+        }
         other => {
             return Err(Error::Other(format!("unsupported program '{other}': only adb and scrcpy are allowed")));
         }
-    }
-    .ok_or(Error::BinaryNotFound)?;
-
-    let output = tokio_command(&bin.display().to_string()).args(args).output().await?;
+    };
     Ok(CommandOutput {
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

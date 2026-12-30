@@ -1,6 +1,5 @@
 //! The root view: all app state, the backend event pump, and the actions the
-//! tabs share. Rendering lives in `ui/`, one module per area, as `impl DroidApp`
-//! blocks (the single-root-view pattern NodeVibeCode uses).
+//! tabs share. Rendering lives in `ui/`, one module per area, as `impl DroidApp` blocks.
 
 use crate::updates::UpdatePhase;
 use droidiord_core::adb::Device;
@@ -337,6 +336,7 @@ pub struct DroidApp {
     pub sar_available: Option<bool>,
     pub sar_version: Option<String>,
     pub sar_bundled_present: bool,
+    pub audio_env_loaded: bool,
     pub sar_install: Option<(String, u8)>,
     pub sar_telemetry: droidiord_core::mic::sar::SarTelemetry,
     pub virtual_mic: droidiord_core::mic::sar::VirtualMicStatus,
@@ -554,13 +554,22 @@ impl DroidApp {
             &mic_volume_slider,
             window,
             |this, _, event: &gpui_kit::component::slider::SliderEvent, window, cx| {
-                let val = match event {
-                    gpui_kit::component::slider::SliderEvent::Change(v) => v.end().round().clamp(0.0, 100.0) as u8,
-                    gpui_kit::component::slider::SliderEvent::Release(v) => v.end().round().clamp(0.0, 100.0) as u8,
+                let (val, persist) = match event {
+                    gpui_kit::component::slider::SliderEvent::Change(v) => {
+                        (v.end().round().clamp(0.0, 100.0) as u8, false)
+                    }
+                    gpui_kit::component::slider::SliderEvent::Release(v) => {
+                        (v.end().round().clamp(0.0, 100.0) as u8, true)
+                    }
                 };
-                if this.mic_config.volume != val {
+                if this.mic_config.volume != val || persist {
                     this.mic_config.volume = val;
-                    this.save_mic_config();
+                    if val > 0 && this.mic_config.mute {
+                        this.mic_config.mute = false;
+                    }
+                    if persist {
+                        this.save_mic_config();
+                    }
                     this.push_live_mic_volume(window, cx);
                     cx.notify();
                 }
@@ -715,6 +724,7 @@ impl DroidApp {
             sar_available: None,
             sar_version: None,
             sar_bundled_present: false,
+            audio_env_loaded: false,
             sar_install: None,
             sar_telemetry: Default::default(),
             virtual_mic: Default::default(),
@@ -865,7 +875,7 @@ impl DroidApp {
         app.refresh_tools(window, cx);
         app.refresh_devices(window, cx);
         app.find_local_targets(window, cx);
-        if app.update_settings.check_on_start {
+        if app.update_settings.check_on_start || app.auto_update_scrcpy {
             app.check_tools_update(true, window, cx);
         }
         crate::updates::on_start(&mut app, just_updated, window, cx);
@@ -996,7 +1006,18 @@ impl DroidApp {
                 self.sync_tray();
             }
             CoreEvent::MirrorExit { serial, code } => self.on_mirror_exit(serial, code, window, cx),
-            CoreEvent::DexChanged => self.dex_windows = droidiord_core::dex::list(&self.core),
+            CoreEvent::DexChanged => {
+                self.dex_windows = droidiord_core::dex::list(&self.core);
+                let online_serials: HashSet<String> =
+                    self.devices.iter().filter(|d| d.is_online()).map(|d| d.serial.clone()).collect();
+                for (serial, launches) in &mut self.dex_launches {
+                    if online_serials.contains(serial) {
+                        launches
+                            .retain(|l| self.dex_windows.iter().any(|w| w.serial == *serial && w.package == l.package));
+                    }
+                }
+                self.dex_launches.retain(|_, launches| !launches.is_empty());
+            }
             CoreEvent::Pairing(event) => self.on_pairing(event, window, cx),
             CoreEvent::BinaryDownload { stage, percent } => {
                 if stage == "ready" {
@@ -1093,7 +1114,8 @@ impl DroidApp {
         // Keep a selection: the previous one if still there, else the first device.
         let keep = self.selected.as_ref().is_some_and(|s| self.devices.iter().any(|d| &d.serial == s));
         if !keep {
-            let first = self.devices.first().map(|d| d.serial.clone());
+            let first =
+                self.devices.iter().find(|d| d.is_online()).or_else(|| self.devices.first()).map(|d| d.serial.clone());
             if first.is_some() || self.selected.is_some() {
                 self.select_device(first, window, cx);
             }
@@ -1221,7 +1243,7 @@ impl DroidApp {
     pub fn load_tab_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.poll_phone_feed(window, cx);
         self.load_files_if_needed(window, cx);
-        if self.tab == Tab::Audio && self.sar_available.is_none() {
+        if self.tab == Tab::Audio && !self.audio_env_loaded {
             self.refresh_audio_environment(window, cx);
         }
         if self.tab == Tab::Settings && self.doctor_checks.is_none() {

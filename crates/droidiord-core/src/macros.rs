@@ -106,65 +106,99 @@ impl MacroRecorder {
     }
 }
 
-/// Replays `m` over `adb shell input`, collapsing each `DOWN -> MOVE* -> UP` segment
-/// into `send_tap` (travel < 16 px) or `send_swipe` (preserving gesture duration).
-pub async fn replay_over_adb(serial: &str, m: &TouchMacro, speed: f32, cancel: Arc<AtomicBool>) -> Result<usize> {
-    let (w, h) = device::screen_size(serial).await?.unwrap_or((1080, 2400));
-    let scale = speed.clamp(0.25, 4.0);
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReplayOp {
+    Sleep(u64),
+    Key(u32),
+    Tap(u32, u32),
+    Swipe(u32, u32, u32, u32, u32),
+}
+
+const LONG_PRESS_MIN_MS: u32 = 250;
+
+fn normalize_speed(speed: f32) -> f32 {
+    if speed.is_finite() { speed.clamp(0.25, 4.0) } else { 1.0 }
+}
+
+/// Converts normalized recorded macro steps into concrete ADB replay operations.
+fn plan_replay(steps: &[MacroStep], width: u32, height: u32, speed: f32) -> Vec<ReplayOp> {
+    let scale = normalize_speed(speed);
     let to_px = |nx: f32, ny: f32| {
-        let x = (nx.clamp(0.0, 1.0) * w.saturating_sub(1) as f32).round() as u32;
-        let y = (ny.clamp(0.0, 1.0) * h.saturating_sub(1) as f32).round() as u32;
+        let nx = if nx.is_finite() { nx.clamp(0.0, 1.0) } else { 0.0 };
+        let ny = if ny.is_finite() { ny.clamp(0.0, 1.0) } else { 0.0 };
+        let x = (nx * width.saturating_sub(1) as f32).round() as u32;
+        let y = (ny * height.saturating_sub(1) as f32).round() as u32;
         (x, y)
     };
-    let mut actions = 0usize;
+    let mut ops = Vec::new();
     let mut active_down: Option<(u32, u32, u32)> = None;
-    let mut last_pos = (0u32, 0u32);
-    for step in &m.steps {
-        if cancel.load(Ordering::Acquire) {
-            break;
-        }
+    for step in steps {
         let wait_ms = ((step.delay_ms as f32) / scale).round() as u64;
         if wait_ms > 0 {
-            if let Some((_, _, ref mut dur)) = active_down {
+            if matches!(step.event, MacroEvent::Key { .. }) {
+                ops.push(ReplayOp::Sleep(wait_ms));
+            } else if let Some((_, _, ref mut dur)) = active_down {
                 *dur = dur.saturating_add(step.delay_ms);
             } else {
-                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                ops.push(ReplayOp::Sleep(wait_ms));
             }
-        }
-        if cancel.load(Ordering::Acquire) {
-            break;
         }
         match step.event {
-            MacroEvent::Key { keycode } => {
-                device::send_keyevent(serial, keycode).await?;
-                actions += 1;
-            }
+            MacroEvent::Key { keycode } => ops.push(ReplayOp::Key(keycode)),
             MacroEvent::Touch { action: ACTION_DOWN, nx, ny } => {
                 let p = to_px(nx, ny);
                 active_down = Some((p.0, p.1, 0));
-                last_pos = p;
             }
-            MacroEvent::Touch { action: ACTION_MOVE, nx, ny } => {
-                last_pos = to_px(nx, ny);
-            }
+            MacroEvent::Touch { action: ACTION_MOVE, .. } => {}
             MacroEvent::Touch { action: ACTION_UP, nx, ny } => {
                 let end = to_px(nx, ny);
                 if let Some((x1, y1, dur)) = active_down.take() {
                     let dx = end.0.abs_diff(x1);
                     let dy = end.1.abs_diff(y1);
                     if dx.max(dy) < 16 {
-                        device::send_tap(serial, x1, y1).await?;
+                        if dur >= LONG_PRESS_MIN_MS {
+                            let hold_ms = ((dur as f32) / scale).round().clamp(80.0, 4000.0) as u32;
+                            ops.push(ReplayOp::Swipe(x1, y1, x1, y1, hold_ms));
+                        } else {
+                            ops.push(ReplayOp::Tap(x1, y1));
+                        }
                     } else {
                         let swipe_ms = ((dur as f32) / scale).round().clamp(80.0, 4000.0) as u32;
-                        device::send_swipe(serial, x1, y1, end.0, end.1, swipe_ms).await?;
+                        ops.push(ReplayOp::Swipe(x1, y1, end.0, end.1, swipe_ms));
                     }
-                    actions += 1;
                 } else {
-                    device::send_tap(serial, last_pos.0, last_pos.1).await?;
-                    actions += 1;
+                    ops.push(ReplayOp::Tap(end.0, end.1));
                 }
             }
             MacroEvent::Touch { .. } => {}
+        }
+    }
+    ops
+}
+
+/// Replays `m` over `adb shell input`, collapsing each `DOWN -> MOVE* -> UP` segment
+/// into `send_tap`, stationary long-press `send_swipe`, or directional `send_swipe`.
+pub async fn replay_over_adb(serial: &str, m: &TouchMacro, speed: f32, cancel: Arc<AtomicBool>) -> Result<usize> {
+    let (w, h) = device::screen_size(serial).await?.unwrap_or((1080, 2400));
+    let mut actions = 0usize;
+    for op in plan_replay(&m.steps, w, h, speed) {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        match op {
+            ReplayOp::Sleep(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+            ReplayOp::Key(keycode) => {
+                device::send_keyevent(serial, keycode).await?;
+                actions += 1;
+            }
+            ReplayOp::Tap(x, y) => {
+                device::send_tap(serial, x, y).await?;
+                actions += 1;
+            }
+            ReplayOp::Swipe(x1, y1, x2, y2, ms) => {
+                device::send_swipe(serial, x1, y1, x2, y2, ms).await?;
+                actions += 1;
+            }
         }
     }
     Ok(actions)
@@ -198,5 +232,25 @@ mod tests {
         let back: TouchMacro = serde_json::from_str(&json).unwrap();
         assert_eq!(back, mac);
         assert!(MacroRecorder::new().finish("empty".into()).is_none());
+    }
+
+    #[test]
+    fn plan_replay_handles_nan_speed_long_press_orphan_up_and_keys() {
+        let steps = vec![
+            MacroStep { delay_ms: 0, event: MacroEvent::Touch { action: ACTION_DOWN, nx: 0.5, ny: 0.5 } },
+            MacroStep { delay_ms: 100, event: MacroEvent::Key { keycode: 4 } },
+            MacroStep { delay_ms: 600, event: MacroEvent::Touch { action: ACTION_UP, nx: 0.5, ny: 0.5 } },
+            MacroStep { delay_ms: 0, event: MacroEvent::Touch { action: ACTION_UP, nx: 0.25, ny: 0.75 } },
+        ];
+        let ops = plan_replay(&steps, 1001, 2001, f32::NAN);
+        assert_eq!(
+            ops,
+            vec![
+                ReplayOp::Sleep(100),
+                ReplayOp::Key(4),
+                ReplayOp::Swipe(500, 1000, 500, 1000, 600),
+                ReplayOp::Tap(250, 1500),
+            ]
+        );
     }
 }

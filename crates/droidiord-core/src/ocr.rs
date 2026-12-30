@@ -24,12 +24,9 @@ fn recognize_bgra_platform(bgra: &[u8], width: u32, height: u32) -> Result<Strin
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Security::Cryptography::CryptographicBuffer;
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
-    // Safe to call repeatedly per worker thread; ignore RPC_E_CHANGED_MODE if already STA.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    // Declared before every WinRT object so they drop before CoUninitialize().
+    let _com = crate::mic::com::ComApartment::init_mta();
     let buf = CryptographicBuffer::CreateFromByteArray(bgra).map_err(|e| Error::other(format!("OCR buffer: {e}")))?;
     let bmp = SoftwareBitmap::CreateCopyFromBuffer(&buf, BitmapPixelFormat::Bgra8, width as i32, height as i32)
         .map_err(|e| Error::other(format!("OCR bitmap: {e}")))?;

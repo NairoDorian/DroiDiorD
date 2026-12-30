@@ -2,7 +2,7 @@
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld.exe"
 
-# `cargo xtask <command>`: setup (auto-install), gate, update, release. See xtask/src/main.rs.
+# `cargo xtask <command>`: setup (auto-install), gate, deps, bump, release. See xtask/src/main.rs.
 [alias]
 xtask = "run --quiet --package xtask --"
 

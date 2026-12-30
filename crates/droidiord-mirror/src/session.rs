@@ -364,6 +364,7 @@ pub fn start_cancellable(
         control_shutdown.try_clone().map_err(|e| e.to_string())?,
     ];
     let audio_enabled = audio.is_some();
+    let audio_shutdown = audio.as_ref().and_then(|a| a.try_clone().ok());
     if let Some(a) = &audio {
         sockets.push(a.try_clone().map_err(|e| e.to_string())?);
     }
@@ -438,6 +439,9 @@ pub fn start_cancellable(
             let was_stopping = stopping.swap(true, Ordering::AcqRel);
             let _ = video_shutdown.shutdown(Shutdown::Both);
             let _ = control_shutdown.shutdown(Shutdown::Both);
+            if let Some(audio_sock) = audio_shutdown {
+                let _ = audio_sock.shutdown(Shutdown::Both);
+            }
             let reason = if was_stopping {
                 None
             } else {
@@ -609,6 +613,10 @@ fn spawn_stall_watchdog(
                 resets = 0;
                 announced_for = Duration::ZERO;
             }
+            if sink.hidden.load(Ordering::Acquire) {
+                announced_for = Duration::ZERO;
+                continue;
+            }
             if sink.session_frames.load(Ordering::Acquire) > 0 || resets >= MAX_STALL_RESETS {
                 announced_for = Duration::ZERO;
                 continue;
@@ -667,10 +675,13 @@ impl Feed {
     }
 
     /// While the decoder is parked off-screen, keep the latest SPS/PPS config packet without decoding.
+    /// A subsequent non-config packet clears `fresh_config` so waking never feeds a mid-GOP P-frame.
     fn observe_while_parked(&mut self, config: bool, data: Vec<u8>) {
         if config {
             self.config = data;
             self.fresh_config = true;
+        } else {
+            self.fresh_config = false;
         }
     }
 }
@@ -744,11 +755,9 @@ mod tests {
         let mut feed = Feed::default();
         feed.failed();
         feed.observe_while_parked(true, vec![7, 8]);
+        // Non-config packet skipped while parked invalidates `fresh_config` so wake waits for a key frame.
         feed.observe_while_parked(false, vec![9, 10]);
-        // Non-keyframe after wake still waits if fresh_config is consumed carefully:
-        assert_eq!(feed.packet(false, false, vec![11]), Some(vec![7, 8, 11]));
-        feed.failed();
-        assert_eq!(feed.packet(false, false, vec![12]), None);
+        assert_eq!(feed.packet(false, false, vec![11]), None);
         assert_eq!(feed.packet(false, true, vec![13]), Some(vec![7, 8, 13]));
     }
 

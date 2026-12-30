@@ -27,8 +27,7 @@ droidiord-mirror = { path = "crates/droidiord-mirror" }
 brand = { path = "crates/brand" }
 
 # UI: one dependency re-exporting GPUI (gpui 0.3.0), the platform layer and the
-# styled components. Pinned exactly: GPUI moves only together with gpui-kit (the rule
-# NodeVibeCode settled on, its D-13).
+# styled components. Pinned exactly: GPUI moves only together with gpui-kit.
 gpui-kit = "=1.2.0"
 
 # Async runtime for process spawning and stdout/stderr streaming. GPUI's own executor is
@@ -104,8 +103,8 @@ droidiord-mirror = { opt-level = 3 }
 codegen-units = 1
 lto = "thin"
 opt-level = 3
-# Line tables go into the PDB beside the exe (Windows), not into the exe: the
-# release job keeps the PDB so crash.log backtraces can be resolved.
+# Line tables go into the PDB beside the exe on Windows local release builds
+# so crash.log backtraces can be resolved.
 debug = "line-tables-only"
 # Unwind: a panic on a worker thread must not kill every mirror, and the panic
 # hook writes a backtrace to crash.log.

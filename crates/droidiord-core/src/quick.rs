@@ -174,10 +174,6 @@ pub async fn set_stream_volume(serial: &str, stream: VolumeStream, level: u32) -
     crate::device::run_shell(serial, &format!("cmd media_session volume --stream {id} --set {level}")).await.map(drop)
 }
 
-pub async fn set_volume(serial: &str, level: u32) -> Result<()> {
-    set_stream_volume(serial, VolumeStream::Media, level).await
-}
-
 fn read_script() -> String {
     let mut script: Vec<String> = Toggle::ALL
         .iter()

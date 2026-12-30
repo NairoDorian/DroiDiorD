@@ -1,6 +1,6 @@
 //! System-wide shortcuts: Ctrl+Alt+Shift plus a letter, which work while another program has the
 //! focus. Windows `RegisterHotKey` on a thread with its own message loop (AGENTS.md rule 6: no
-//! Win32 calls on the UI thread). Each press arrives as [`CoreEvent::Hotkey`].
+//! Win32 calls on the UI thread). Each press arrives as [`crate::CoreEvent::Hotkey`].
 
 use crate::Core;
 

@@ -724,7 +724,7 @@ impl DroidApp {
             WALLPAPERS.iter().find(|w| w.0 == current_wall).map(|w| w.1).unwrap_or("Wallpaper")
         };
         Button::new("dex-wall-menu")
-            .small()
+            .xsmall()
             .outline()
             .dropdown_caret(true)
             .icon(IconName::Wallpaper)
@@ -969,10 +969,11 @@ impl DroidApp {
                                     for (label, id) in [("Docked bottom", "bottom"), ("Floating dock", "floating")] {
                                         let weak = w_bar.clone();
                                         sub = sub.item(PopupMenuItem::new(label).checked(bar_cur == id).on_click(
-                                            move |_, _, cx| {
+                                            move |_, window, cx| {
                                                 let _ = weak.update(cx, |app, cx| {
                                                     app.shell.taskbar_pos = id.into();
                                                     app.save_shell();
+                                                    app.fit_panes(window, cx);
                                                     cx.notify();
                                                 });
                                             },
@@ -1400,28 +1401,35 @@ impl DroidApp {
                                     .child(package.clone()),
                             ),
                     )
-                    .child(
+                    .child({
+                        let on_taskbar = self.shell.is_pinned(&package);
+                        let fully_pinned = on_desktop && on_taskbar;
                         Button::new(gpui_kit::ElementId::Name(format!("start-pin-{package}").into()))
                             .xsmall()
                             .ghost()
-                            .icon(if on_desktop { IconName::PinOff } else { IconName::Pin })
-                            .tooltip(if on_desktop {
-                                "On desktop (click to pin taskbar)"
+                            .toggled(fully_pinned)
+                            .icon(if on_taskbar { IconName::PinOff } else { IconName::Pin })
+                            .tooltip(if fully_pinned {
+                                "Unpin from taskbar"
+                            } else if on_desktop {
+                                "Pin to taskbar"
                             } else {
                                 "Pin to desktop & taskbar"
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                if on_desktop {
+                                if on_taskbar {
                                     this.shell.toggle_pin(&pin_pkg);
                                 } else {
-                                    this.shell.pin_to_desktop(&pin_pkg, &pin_label);
+                                    if !on_desktop {
+                                        this.shell.pin_to_desktop(&pin_pkg, &pin_label);
+                                    }
                                     this.shell.ensure_pinned(&pin_pkg);
                                 }
                                 this.save_shell();
                                 cx.notify();
-                            })),
-                    ),
+                            }))
+                    }),
             );
         }
 
@@ -1815,6 +1823,7 @@ impl DroidApp {
         for pkg in items {
             let label = label_of(&pkg);
             let dex_id = self.dex_windows.iter().find(|w| w.serial == serial && w.package == pkg).map(|w| w.id.clone());
+            let ctx_dex_id = dex_id.clone();
             let app_handle = self
                 .app_windows
                 .iter()
@@ -1868,21 +1877,38 @@ impl DroidApp {
                             let p_open = ctx_pkg.clone();
                             let l_open = ctx_label.clone();
                             let p_pin = ctx_pkg.clone();
+                            let menu_dex_id = ctx_dex_id.clone();
                             menu.min_w(px(176.0))
                                 .item(
                                     PopupMenuItem::new(if running { "Focus window" } else { "Open" })
                                         .icon(IconName::AppWindow)
                                         .on_click(move |_, window, cx| {
+                                            let ctx_dex_id = menu_dex_id.clone();
                                             let _ = w_open.update(cx, |app, cx| {
-                                                let ff = app.shell.default_form_factor.clone();
-                                                app.launch_app_window(
-                                                    p_open.clone(),
-                                                    l_open.clone(),
-                                                    &ff,
-                                                    None,
-                                                    window,
-                                                    cx,
-                                                );
+                                                if let Some(id) = ctx_dex_id.clone() {
+                                                    let core = app.core.clone();
+                                                    app.run(
+                                                        window,
+                                                        cx,
+                                                        async move { dex::focus(&core, &id) },
+                                                        |_, _, _, _| {},
+                                                    );
+                                                } else if let Some(handle) = app_handle {
+                                                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                                                } else if let Some(id) = pane_id {
+                                                    app.set_desktop_mode(true, window, cx);
+                                                    app.raise_pane(id, window, cx);
+                                                } else {
+                                                    let ff = app.shell.default_form_factor.clone();
+                                                    app.launch_app_window(
+                                                        p_open.clone(),
+                                                        l_open.clone(),
+                                                        &ff,
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
                                             });
                                         }),
                                 )
@@ -2339,9 +2365,10 @@ impl DroidApp {
                             "dex-taskbar-pos",
                             vec![("Docked".into(), "bottom".into()), ("Floating".into(), "floating".into())],
                             &self.shell.taskbar_pos,
-                            picker(cx, |app, v, _, _| {
+                            picker(cx, |app, v, window, cx| {
                                 app.shell.taskbar_pos = v;
                                 app.save_shell();
+                                app.fit_panes(window, cx);
                             }),
                         ),
                     ))

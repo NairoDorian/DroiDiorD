@@ -3,8 +3,8 @@
 //!
 //! scrcpy 5.0+ publishes static builds for Windows (`.zip`), macOS and Linux
 //! (`.tar.gz`) on GitHub Releases, each bundling a matching `adb`. The archive
-//! is checked against the release's `SHA256SUMS.txt` when the release has one,
-//! then unpacked into the per-user data directory ([`crate::paths::managed_bin_dir`]),
+//! must match the release's `SHA256SUMS.txt` (fails closed when absent),
+//! then unpacks into the per-user data directory ([`crate::paths::managed_bin_dir`]),
 //! which [`crate::scrcpy::resolve_binary`] searches second. Nothing is written
 //! next to the executable, so an install under `Program Files` keeps working.
 //!
@@ -83,10 +83,13 @@ fn pick_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     assets.iter().find(|a| tokens.iter().any(|t| a.name.contains(t)) && a.name.ends_with(extension))
 }
 
-/// The installed scrcpy version (`"5.0.1"`), if any.
+/// The installed scrcpy version (`"5.2"`), if any.
 pub async fn local_version() -> Option<String> {
     let bin = resolve_binary("scrcpy", None)?;
     let out = tokio_command(&bin.display().to_string()).arg("--version").output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
     String::from_utf8_lossy(&out.stdout).lines().next().and_then(|l| l.split_whitespace().nth(1)).map(|v| v.to_string())
 }
 
@@ -189,7 +192,11 @@ pub async fn install_latest(core: &Core) -> Result<PathBuf> {
     };
     let mut bytes: Vec<u8> = Vec::with_capacity((total as usize).min(16 * 1024 * 1024));
     let mut last_percent = 0u8;
-    while let Some(chunk) = response.chunk().await.map_err(|e| Error::Other(format!("download: {e}")))? {
+    while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(30), response.chunk())
+        .await
+        .map_err(|_| Error::other("download timed out"))?
+        .map_err(|e| Error::Other(format!("download: {e}")))?
+    {
         bytes.extend_from_slice(&chunk);
         if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
             return Err(Error::other("download exceeded the size limit"));
@@ -237,7 +244,22 @@ pub async fn install_latest(core: &Core) -> Result<PathBuf> {
     let _ = std::fs::remove_dir_all(&previous);
     if dir.exists() {
         crate::adb::kill_server().await.ok();
-        if let Err(e) = std::fs::rename(&dir, &previous) {
+        let mut last_err = None;
+        for attempt in 0..8 {
+            match std::fs::rename(&dir, &previous) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt + 1 < 8 {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e.into());
         }

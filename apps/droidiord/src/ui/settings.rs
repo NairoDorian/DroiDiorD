@@ -43,7 +43,7 @@ const SCRCPY_SHORTCUTS: [(&str, &str); 16] = [
 ];
 
 /// DroiDiorD's own shortcuts.
-const APP_SHORTCUTS: [(&str, &str); 20] = [
+const APP_SHORTCUTS: [(&str, &str); 21] = [
     ("Ctrl+Shift+M", "Start mirroring the selected device"),
     ("Ctrl+Shift+X", "Stop mirroring the selected device"),
     ("Ctrl+Shift+S", "Screenshot of the selected device"),
@@ -58,8 +58,9 @@ const APP_SHORTCUTS: [(&str, &str); 20] = [
     ("Alt+C", "Copy screen text with OCR in phone window"),
     ("Alt+R", "Reset OCR scroll-merge buffer in phone window"),
     ("Alt+K", "Cycle gaming keymap overlay in phone window"),
-    ("Ctrl+Alt+Shift+G", "Exit Ghost click-through mode (global)"),
-    ("Ctrl+Alt+Shift+N", "Switch to next connected Android device (global)"),
+    ("Ctrl+V", "Paste PC clipboard into phone window"),
+    ("Right-click", "Back / wake in phone window"),
+    ("Middle-click", "Home in phone window"),
     ("Ctrl+Wheel", "Pinch to zoom in phone window"),
     ("Ctrl+`", "Open or hide the log dock"),
     ("Ctrl+,", "Settings"),
@@ -398,7 +399,7 @@ impl DroidApp {
                     v_flex()
                         .gap_1()
                         .child(hint(&p, format!("{stage} {percent}%")))
-                        .child(Progress::new("tools-dl").value(f32::from(percent))),
+                        .child(Progress::new("settings-tools-progress").value(f32::from(percent))),
                 )
             })
             .child(
@@ -495,9 +496,19 @@ impl DroidApp {
                             }),
                     ),
             )
-            .child(self.render_tools_sar_section(cx))
+            .when(cfg!(windows), |el| {
+                #[cfg(windows)]
+                {
+                    el.child(self.render_tools_sar_section(cx))
+                }
+                #[cfg(not(windows))]
+                {
+                    el
+                }
+            })
     }
 
+    #[cfg(windows)]
     fn render_tools_sar_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
         let pinned = droidiord_core::mic::sar_installer::PINNED_SAR_VERSION;
@@ -526,7 +537,7 @@ impl DroidApp {
                     v_flex()
                         .gap_1()
                         .child(hint(&p, format!("SAR: {stage} {percent}%")))
-                        .child(Progress::new("settings-sar-dl").value(f32::from(percent))),
+                        .child(Progress::new("settings-sar-progress").value(f32::from(percent))),
                 )
             })
             .child(
@@ -821,6 +832,7 @@ impl DroidApp {
                                     .ghost()
                                     .icon(IconName::ClipboardCopy)
                                     .label("Copy redacted report")
+                                    .disabled(self.doctor_checks.is_none())
                                     .tooltip("Copy OS, build, and Doctor report with paths, IPs, and serials scrubbed")
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         let mut raw = format!(

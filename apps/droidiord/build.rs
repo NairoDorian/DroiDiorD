@@ -3,9 +3,9 @@
 //! `{ENV_PREFIX}_LANE` (see the `brand` crate) is set by the release workflows; a plain `cargo build`
 //! is a `local-build`, which never updates itself.
 //!
-//! The version is `0.0.N`, N the number of the commit built (git's count up to HEAD), as
-//! NodeVibeCode's Noodle numbers its builds; `{ENV_PREFIX}_COMMIT_NUMBER` names N where the clone
-//! has no full history. On Windows the executable also gets its icon and version resource.
+//! The version is `0.0.N`, N the number of the commit built (git's count up to HEAD);
+//! `{ENV_PREFIX}_COMMIT_NUMBER` names N where the clone has no full history. On Windows
+//! the executable also gets its icon and version resource.
 
 use std::path::PathBuf;
 use std::process::Command;

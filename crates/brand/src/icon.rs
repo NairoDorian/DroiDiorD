@@ -48,11 +48,12 @@ pub fn icon_rgba(size: u32) -> Vec<u8> {
 
 /// A Windows `.ico` file holding the icon at each of `sizes` (1 to 256 px), as 32-bit images.
 pub fn icon_ico(sizes: &[u32]) -> Vec<u8> {
-    let images: Vec<Vec<u8>> = sizes.iter().map(|&size| ico_image(size)).collect();
+    let valid: Vec<u32> = sizes.iter().copied().filter(|&s| s > 0).collect();
+    let images: Vec<Vec<u8>> = valid.iter().map(|&size| ico_image(size)).collect();
     let mut out = vec![0, 0, 1, 0];
-    out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
-    let mut offset = 6 + 16 * sizes.len();
-    for (&size, image) in sizes.iter().zip(&images) {
+    out.extend_from_slice(&(valid.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * valid.len();
+    for (&size, image) in valid.iter().zip(&images) {
         // The directory says 0 for 256.
         let side = if size >= 256 { 0 } else { size as u8 };
         out.extend_from_slice(&[side, side, 0, 0]);

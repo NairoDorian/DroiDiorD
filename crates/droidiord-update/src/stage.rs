@@ -142,8 +142,8 @@ pub fn find_staged(updates: &Path, lane: &str) -> Option<Staged> {
     newest
 }
 
-/// Unpack a release zip. Refuses entries that leave the folder, symlinks,
-/// and archives that unpack to more than 1 GiB.
+/// Unpack a release zip. Refuses entries that leave the folder and archives
+/// that unpack to more than 1 GiB; skips symlinks.
 pub fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
     use std::io::Read;
     const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
@@ -209,11 +209,12 @@ mod tests {
 
     #[test]
     fn extracts_and_refuses_traversal() {
-        let dir = std::env::temp_dir().join(format!("droidiord-stage-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("{}-stage-{}", brand::SLUG, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        extract_zip(&zip_with(&[("droidiord.exe", b"exe"), ("docs/README.md", b"hi")]), &dir).unwrap();
-        assert_eq!(std::fs::read(dir.join("droidiord.exe")).unwrap(), b"exe");
+        let exe = brand::exe_file();
+        extract_zip(&zip_with(&[(&exe, b"exe"), ("docs/README.md", b"hi")]), &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join(&exe)).unwrap(), b"exe");
         assert!(dir.join("docs").join("README.md").exists());
         assert!(extract_zip(&zip_with(&[("../evil.exe", b"x")]), &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);

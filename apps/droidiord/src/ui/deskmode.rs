@@ -228,10 +228,11 @@ impl Desk {
     }
 }
 
-/// The desktop's size in a window: all of it but the taskbar.
-fn desk_area(window: &Window) -> (f32, f32) {
+/// The desktop's size in a window: all of it but the taskbar (plus 8 px bottom margin when floating).
+fn desk_area_for(window: &Window, floating: bool) -> (f32, f32) {
     let viewport = window.viewport_size();
-    (f32::from(viewport.width), (f32::from(viewport.height) - TASKBAR).max(MIN_H))
+    let bar = if floating { TASKBAR + 8.0 } else { TASKBAR };
+    (f32::from(viewport.width), (f32::from(viewport.height) - bar).max(MIN_H))
 }
 
 /// A pane's first size: the app's display 1:1 (`client`), scaled down to fit 85% of the desktop.
@@ -453,7 +454,7 @@ impl DroidApp {
             cx.notify();
             return;
         }
-        let area = desk_area(window);
+        let area = desk_area_for(window, self.shell.taskbar_pos == "floating");
         let rects = layout_rects(self.desk.panes.len(), area, layout, self.shell.grid_columns as usize);
         let ids: Vec<u64> = self.desk.panes.iter().map(|p| p.id).collect();
         for (pane, rect) in self.desk.panes.iter_mut().zip(rects) {
@@ -481,9 +482,15 @@ impl DroidApp {
         if self.desk.on == on {
             return;
         }
+        if on && !self.selected_device().is_some_and(|d| d.is_online()) && self.desk.panes.is_empty() {
+            self.warn(window, cx, "Connect an online Android device before entering desktop mode.");
+            return;
+        }
         self.desk.on = on;
         self.desk.drag = None;
         self.start_menu_open = false;
+        self.desk_drawer_open = false;
+        self.open_folder = None;
         if on {
             self.fit_panes(window, cx);
             if let Some(serial) = self.selected.clone()
@@ -561,7 +568,7 @@ impl DroidApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let area = desk_area(window);
+        let area = desk_area_for(window, self.shell.taskbar_pos == "floating");
         let key = pane_key(package.as_deref());
         let saved = self.store.setting_or::<HashMap<String, Placement>>(LAYOUT_KEY, HashMap::new()).remove(&key);
         let (rect, snapped) = match saved {
@@ -792,7 +799,7 @@ impl DroidApp {
 
     /// Snaps a pane (to a half or the whole desktop), or takes it back to its own rectangle.
     fn snap_pane(&mut self, id: u64, snap: Option<Snap>, window: &mut Window, cx: &mut Context<Self>) {
-        let area = desk_area(window);
+        let area = desk_area_for(window, self.shell.taskbar_pos == "floating");
         let Some(i) = self.desk.index(id) else { return };
         let pane = &mut self.desk.panes[i];
         let free = pane.placement().rect;
@@ -831,7 +838,7 @@ impl DroidApp {
     fn drag_to(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut drag) = self.desk.drag else { return };
         let Some(i) = self.desk.index(drag.id) else { return };
-        let area = desk_area(window);
+        let area = desk_area_for(window, self.shell.taskbar_pos == "floating");
         let pointer = (f32::from(position.x), f32::from(position.y));
         let (dx, dy) = (pointer.0 - f32::from(drag.start.x), pointer.1 - f32::from(drag.start.y));
         let pane = &mut self.desk.panes[i];
@@ -894,7 +901,7 @@ impl DroidApp {
     /// Keeps panes on the desktop after the window changed size or DPI: snapped panes follow it,
     /// the others stay reachable. Called from `observe_window_bounds`, never from `render()`.
     pub(crate) fn fit_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let area = desk_area(window);
+        let area = desk_area_for(window, self.shell.taskbar_pos == "floating");
         let scale = window.scale_factor();
         let dpi_changed = (self.desk.scale - scale).abs() > f32::EPSILON && self.desk.scale > 0.0;
         self.desk.area = area;
@@ -979,9 +986,9 @@ impl DroidApp {
             .on_mouse_down(MouseButton::Left, cx.listener(raise))
             .on_mouse_down(MouseButton::Right, cx.listener(raise))
             .on_mouse_down(MouseButton::Middle, cx.listener(raise))
-            .when(focused, |el| el.child(div().flex_none().h(px(2.0)).w_full().bg(p.accent)))
             .child(self.render_title_bar(pane, focused, cx))
             .child(body)
+            .when(focused, |el| el.child(div().absolute().top_0().left_0().right_0().h(px(2.0)).bg(p.accent)))
             .child(
                 div()
                     .id(ElementId::Name(format!("pane-grip-{id}").into()))
