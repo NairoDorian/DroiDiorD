@@ -96,6 +96,9 @@ pub struct DexLaunch {
     pub no_vd_destroy_content: bool,
     pub no_audio: bool,
     pub fullscreen: bool,
+    /// Optional output path for per-window recording (`--record=<path>`).
+    #[serde(default)]
+    pub record_file: Option<String>,
 }
 
 impl Default for DexLaunch {
@@ -125,6 +128,7 @@ impl Default for DexLaunch {
             no_vd_destroy_content: false,
             no_audio: false,
             fullscreen: false,
+            record_file: None,
         }
     }
 }
@@ -238,6 +242,9 @@ pub fn build_args(p: &DexLaunch, mute_secondary_audio: bool, is_samsung_oneui: b
     if p.no_audio || mute_secondary_audio {
         a.push("--no-audio".into());
     }
+    if let Some(rec) = p.record_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        a.push(format!("--record={rec}"));
+    }
 
     a.push("--keyboard=uhid".into());
     a.push("--video-buffer=20".into());
@@ -269,15 +276,18 @@ pub async fn is_samsung_oneui(core: &Core, serial: &str) -> bool {
     if let Some(&cached) = core.state().oneui_cache.lock().ok().and_then(|c| c.get(serial).copied()).as_ref() {
         return cached;
     }
-    let is_oneui = match resolve_binary("adb", None) {
-        Some(adb) => tokio_command(&adb.display().to_string())
-            .args(["-s", serial, "shell", "getprop", "ro.build.version.oneui"])
-            .output()
-            .await
-            .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-            .unwrap_or(false),
-        None => false,
+    let Some(adb) = resolve_binary("adb", None) else { return false };
+    let Ok(output) = tokio_command(&adb.display().to_string())
+        .args(["-s", serial, "shell", "getprop", "ro.build.version.oneui"])
+        .output()
+        .await
+    else {
+        return false;
     };
+    if !output.status.success() {
+        return false;
+    }
+    let is_oneui = !String::from_utf8_lossy(&output.stdout).trim().is_empty();
     if let Ok(mut cache) = core.state().oneui_cache.lock() {
         cache.insert(serial.to_string(), is_oneui);
     }
@@ -437,7 +447,7 @@ pub fn list(core: &Core) -> Vec<DexWindow> {
             started_at: s.started_at,
         })
         .collect();
-    list.sort_by_key(|w| (w.started_at, w.id.clone()));
+    list.sort_by_key(|w| (w.started_at, w.id.strip_prefix("dex-").and_then(|n| n.parse::<u64>().ok()).unwrap_or(0)));
     list
 }
 
@@ -501,6 +511,8 @@ mod tests {
         assert!(!args.iter().any(|a| a.starts_with("--video-bit-rate=")));
         let fast = DexLaunch { video_bit_rate: Some(3_000_000), ..sample(true) };
         assert!(build_args(&fast, false, false).iter().any(|a| a == "--video-bit-rate=3000000"));
+        let rec = DexLaunch { record_file: Some("C:/Videos/app.mp4".into()), ..sample(true) };
+        assert!(build_args(&rec, false, false).iter().any(|a| a == "--record=C:/Videos/app.mp4"));
     }
 
     #[test]

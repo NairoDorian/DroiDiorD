@@ -68,8 +68,17 @@ pub fn parse_devices_output(text: &str) -> Vec<Device> {
             Some(s) if !s.is_empty() => s.to_string(),
             _ => continue,
         };
-        let state = parts.next().unwrap_or("offline").to_string();
-        let connection = if serial.contains(':') { "tcpip" } else { "usb" }.to_string();
+        let state = match parts.next() {
+            Some("no") if parts.next() == Some("permissions") => "no permissions".to_string(),
+            Some(s @ ("device" | "offline" | "unauthorized" | "emulator" | "recovery" | "sideload" | "bootloader")) => {
+                s.to_string()
+            }
+            Some(_) => continue,
+            None => continue,
+        };
+        let is_wireless =
+            serial.contains(':') || serial.contains("._adb-tls-connect._tcp") || serial.contains("._adb._tcp");
+        let connection = if is_wireless { "tcpip" } else { "usb" }.to_string();
         let model = line.split_whitespace().find_map(|t| t.strip_prefix("model:")).map(|m| m.replace('_', " "));
 
         devices.push(Device { serial, state, connection, model });
@@ -85,9 +94,15 @@ pub async fn list_devices() -> Result<Vec<Device>> {
     Ok(parse_devices_output(&text))
 }
 
+/// Formats `host:port`, bracketing raw IPv6 literals.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let host = host.trim();
+    if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
 /// `adb connect <ip>:<port>` for wireless debugging.
 pub async fn connect(ip: &str, port: u16) -> Result<String> {
-    let address = format!("{ip}:{port}");
+    let address = format_host_port(ip, port);
     let output =
         tokio_command(&adb_bin()).args(["connect", &address]).output().await.map_err(|_| Error::AdbNotFound)?;
 
@@ -194,11 +209,15 @@ pub async fn disconnect(address: &str) -> Result<String> {
 }
 
 async fn has_package(adb: &str, serial: &str, package: &str) -> bool {
+    if crate::apps::validate_package(package).is_err() {
+        return false;
+    }
     let mut cmd = tokio_command(adb);
     if !serial.is_empty() {
         cmd.args(["-s", serial]);
     }
-    cmd.args(["shell", "pm", "path", package]);
+    let command = format!("pm path {}", crate::files::sh_quote(package));
+    cmd.args(["shell", &command]);
     match cmd.output().await {
         Ok(out) => String::from_utf8_lossy(&out.stdout).contains("package:"),
         Err(_) => false,
@@ -266,10 +285,13 @@ pub fn spawn_device_tracker(core: Core) {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
-    let runner = core.clone();
-    runner.spawn(async move {
+    let weak = core.downgrade();
+    core.spawn(async move {
         let mut backoff_ms: u64 = 1000;
         loop {
+            if weak.is_shutting_down() {
+                break;
+            }
             let Some(bin_path) = crate::scrcpy::resolve_binary("adb", None) else {
                 // Not installed yet: report "no devices" and look again shortly.
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -290,21 +312,32 @@ pub fn spawn_device_tracker(core: Core) {
             if let Some(mut stdout) = child.stdout.take() {
                 let mut len_buf = [0u8; 4];
                 while stdout.read_exact(&mut len_buf).await.is_ok() {
-                    let hex_str = std::str::from_utf8(&len_buf).unwrap_or("0000");
-                    let frame_len = usize::from_str_radix(hex_str, 16).unwrap_or(0);
-                    if frame_len > 0 && frame_len <= 65536 {
+                    if weak.is_shutting_down() {
+                        break;
+                    }
+                    let Ok(hex_str) = std::str::from_utf8(&len_buf) else { break };
+                    let Ok(frame_len) = usize::from_str_radix(hex_str, 16) else { break };
+                    if frame_len > 65536 {
+                        break;
+                    }
+                    if frame_len > 0 {
                         let mut payload = vec![0u8; frame_len];
                         if stdout.read_exact(&mut payload).await.is_err() {
                             break;
                         }
                     }
-                    if let Ok(devices) = list_devices().await {
-                        core.emit(CoreEvent::DevicesUpdated(devices));
+                    if let Ok(devices) = list_devices().await
+                        && !weak.emit(CoreEvent::DevicesUpdated(devices))
+                    {
+                        break;
                     }
                 }
             }
 
             let _ = child.kill().await;
+            if weak.is_shutting_down() {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         }
     });

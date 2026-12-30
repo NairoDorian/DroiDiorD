@@ -1,6 +1,6 @@
 //! Settings tab: appearance, tools, updates and lanes, install, data, diagnostics.
 
-use super::widgets::{card, chip, heading, hint, picker, row, select};
+use super::widgets::{card, chip, hint, picker, row, section_heading, select, select_opt};
 use crate::app::DroidApp;
 use crate::theme::{self, THEMES, alpha, hex};
 use crate::updates::UpdatePhase;
@@ -8,16 +8,19 @@ use droidiord_core::backup;
 use droidiord_core::hotkeys::Hotkey;
 use droidiord_core::store::Store;
 use droidiord_update::{LANES_FOR_PEOPLE, lane_label, lane_name};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
+use std::time::Duration;
 
 /// scrcpy's own window shortcuts (MOD = left Alt or left Super by default).
 const SCRCPY_SHORTCUTS: [(&str, &str); 16] = [
@@ -40,12 +43,21 @@ const SCRCPY_SHORTCUTS: [(&str, &str); 16] = [
 ];
 
 /// DroiDiorD's own shortcuts.
-const APP_SHORTCUTS: [(&str, &str); 5] = [
+const APP_SHORTCUTS: [(&str, &str); 14] = [
     ("Ctrl+Shift+M", "Start mirroring the selected device"),
     ("Ctrl+Shift+X", "Stop mirroring the selected device"),
     ("Ctrl+Shift+S", "Screenshot of the selected device"),
+    ("Ctrl+K / Ctrl+Shift+P", "Command palette"),
+    ("Ctrl+B", "Toggle device sidebar"),
+    ("Ctrl+1–6", "Switch tabs"),
+    ("Ctrl+Shift+D", "Toggle desktop mode"),
+    ("Alt+`", "Next desktop window"),
+    ("Alt+Shift+←/→", "Snap front desktop window left / right"),
+    ("Alt+Shift+↑", "Maximize front desktop window"),
+    ("Alt+Shift+↓", "Restore or minimize front desktop window"),
     ("Ctrl+`", "Open or hide the log dock"),
     ("Ctrl+,", "Settings"),
+    ("Esc", "Close active overlay, menu, or dialog"),
 ];
 
 impl DroidApp {
@@ -54,6 +66,32 @@ impl DroidApp {
             Ok(json) => self.save_text_file(&backup::file_name(), json, window, cx),
             Err(e) => self.error(window, cx, format!("Backup failed: {e}")),
         }
+    }
+
+    fn sync_profile_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let profile = self.selected.as_deref().and_then(|s| self.profiles.get(s)).cloned();
+        if let Some(preset_id) = profile
+            .as_ref()
+            .and_then(|p| p.default_preset_id.as_ref())
+            .filter(|id| self.presets.iter().any(|p| &p.id == *id))
+            .cloned()
+        {
+            self.selected_preset = Some(preset_id);
+            self.preset_dirty = false;
+        } else if self.selected_preset.as_deref().is_some_and(|id| !self.presets.iter().any(|p| p.id == id)) {
+            self.selected_preset = None;
+            self.preset_dirty = false;
+        }
+        let alias = profile.as_ref().and_then(|p| p.alias.clone()).unwrap_or_default();
+        let encoder = profile
+            .as_ref()
+            .and_then(|p| p.config_overrides.as_ref())
+            .and_then(|o| o.video_encoder.clone())
+            .unwrap_or_default();
+        let alias_input = self.inputs.alias.clone();
+        let encoder_input = self.inputs.encoder_override.clone();
+        self.set_input(&alias_input, &alias, window, cx);
+        self.set_input(&encoder_input, &encoder, window, cx);
     }
 
     fn import_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -66,60 +104,115 @@ impl DroidApp {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
-            let text = std::fs::read_to_string(&path);
             let _ = this.update_in(cx, |app, window, cx| {
-                let result = text.map_err(droidiord_core::Error::from).and_then(|t| backup::parse(&t)).and_then(|b| {
-                    let report = backup::restore(&app.store, &b)?;
-                    Ok((b, report))
-                });
-                match result {
-                    Ok((b, report)) => {
-                        app.reload_presets();
-                        app.profiles = app.store.profiles().unwrap_or_default();
-                        app.shell = app.store.shell_for(app.selected.as_deref());
-                        if let Some(config) = b.active_config {
-                            app.load_config(config, window, cx);
+                let store = app.store.clone();
+                let core = app.core.clone();
+                app.run_busy(
+                    "data-import",
+                    window,
+                    cx,
+                    async move {
+                        core.spawn_blocking(move || {
+                            let text = std::fs::read_to_string(&path)?;
+                            let b = backup::parse(&text)?;
+                            let report = backup::restore(&store, &b)?;
+                            Ok::<_, droidiord_core::Error>((b, report))
+                        })
+                        .await
+                        .map_err(|e| droidiord_core::Error::other(format!("restore task failed: {e}")))?
+                    },
+                    |app, result, window, cx| match result {
+                        Ok((b, report)) => {
+                            app.reload_presets();
+                            app.profiles = app.store.profiles().unwrap_or_default();
+                            app.shell = app.store.shell_for(app.selected.as_deref());
+                            if let Some(config) = b.active_config {
+                                app.load_config(config, window, cx);
+                            }
+                            app.sync_profile_ui(window, cx);
+                            app.success(window, cx, report.summary());
                         }
-                        app.success(window, cx, report.summary());
-                    }
-                    Err(e) => app.error(window, cx, format!("Restore failed: {e}")),
-                }
+                        Err(e) => app.error(window, cx, format!("Restore failed: {e}")),
+                    },
+                );
             });
         })
         .detach();
     }
 
     fn import_omegui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = Store::omegui_database_path() else {
+        let Some(path) = self.omegui_db_path.clone().or_else(Store::omegui_database_path) else {
             self.warn(window, cx, "No OMEGUI database was found on this computer.");
             return;
         };
-        match self.store.import_omegui(&path) {
-            Ok(r) => {
-                self.reload_presets();
-                self.profiles = self.store.profiles().unwrap_or_default();
-                self.history = self.store.history(15).unwrap_or_default();
-                self.success(
-                    window,
-                    cx,
-                    format!(
-                        "Imported from OMEGUI: {} presets, {} profiles, {} history entries, {} desktop layouts.",
-                        r.presets, r.profiles, r.history, r.shells
-                    ),
-                );
-            }
-            Err(e) => self.error(window, cx, format!("Import failed: {e}")),
-        }
+        let store = self.store.clone();
+        let core = self.core.clone();
+        self.run_busy(
+            "data-import",
+            window,
+            cx,
+            async move {
+                core.spawn_blocking(move || store.import_omegui(&path))
+                    .await
+                    .map_err(|e| droidiord_core::Error::other(format!("import task failed: {e}")))?
+            },
+            |app, result, window, cx| match result {
+                Ok(r) => {
+                    app.reload_presets();
+                    app.profiles = app.store.profiles().unwrap_or_default();
+                    app.history = app.store.history(15).unwrap_or_default();
+                    app.shell = app.store.shell_for(app.selected.as_deref());
+                    app.sync_profile_ui(window, cx);
+                    app.success(
+                        window,
+                        cx,
+                        format!(
+                            "Imported from OMEGUI: {} presets, {} profiles, {} history entries, {} desktop layouts.",
+                            r.presets, r.profiles, r.history, r.shells
+                        ),
+                    );
+                }
+                Err(e) => app.error(window, cx, format!("Import failed: {e}")),
+            },
+        );
     }
 
-    fn run_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_bin_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.input_text(&self.inputs.bin_dir, cx);
+        let value = (!dir.is_empty()).then_some(dir);
+        droidiord_core::scrcpy::set_custom_bin_dir(value.clone());
+        let _ = self.store.set_setting("bin_dir", &value);
+        self.refresh_tools(window, cx);
+        self.refresh_devices(window, cx);
+    }
+
+    pub(crate) fn run_doctor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let devices = self.devices.clone();
+        self.run_busy(
+            "doctor",
+            window,
+            cx,
+            async move { Ok::<_, droidiord_core::Error>(droidiord_core::system::run_doctor(&devices).await) },
+            |app, result, _, _| {
+                if let Ok(checks) = result {
+                    app.doctor_checks = Some(checks);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn run_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let program = self.console_program;
         let args: Vec<String> = droidiord_core::scrcpy::tokenize(&self.input_text(&self.inputs.console_args, cx));
         self.run_busy(
             "console",
             window,
             cx,
-            async move { droidiord_core::system::run_command(program, &args).await },
+            async move {
+                tokio::time::timeout(Duration::from_secs(30), droidiord_core::system::run_command(program, &args))
+                    .await
+                    .map_err(|_| droidiord_core::Error::other("Command timed out after 30 s."))?
+            },
             |app, result, window, cx| match result {
                 Ok(out) => app.console_output = Some(out),
                 Err(e) => app.error(window, cx, e.to_string()),
@@ -146,30 +239,73 @@ impl DroidApp {
             swatches = swatches.child(
                 v_flex()
                     .id(gpui_kit::ElementId::Name(format!("theme-{}", t.id).into()))
-                    .w(px(130.0))
-                    .gap_1()
-                    .p_2()
+                    .w(px(148.0))
+                    .overflow_hidden()
                     .rounded(px(10.0))
                     .cursor_pointer()
                     .bg(hex(t.surface))
                     .border_2()
                     .border_color(if selected { hex(t.accent) } else { hex(t.border) })
+                    .hover(|s| s.border_color(hex(t.accent)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         theme::apply(t.id, cx);
                         let _ = this.store.set_setting("theme", t.id);
                         cx.notify();
                     }))
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .child(div().w(px(18.0)).h(px(18.0)).rounded(px(9.0)).bg(hex(t.accent)))
-                            .child(div().w(px(18.0)).h(px(18.0)).rounded(px(9.0)).bg(hex(t.accent2)))
-                            .child(div().w(px(18.0)).h(px(18.0)).rounded(px(9.0)).bg(hex(t.bg))),
+                        // Mini window preview strip showing bg, surface, and accent bar.
+                        v_flex()
+                            .h(px(40.0))
+                            .bg(hex(t.bg))
+                            .border_b_1()
+                            .border_color(hex(t.border))
+                            .child(
+                                h_flex()
+                                    .h(px(10.0))
+                                    .px_1p5()
+                                    .gap_1()
+                                    .items_center()
+                                    .bg(hex(t.surface2))
+                                    .child(div().w(px(18.0)).h(px(3.0)).rounded(px(2.0)).bg(hex(t.accent)))
+                                    .child(div().w(px(10.0)).h(px(3.0)).rounded(px(2.0)).bg(hex(t.accent2))),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .p_1p5()
+                                    .gap_1()
+                                    .child(div().w(px(24.0)).h_full().rounded(px(3.0)).bg(hex(t.surface)))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .gap(px(2.0))
+                                            .child(div().h(px(5.0)).w_full().rounded(px(2.0)).bg(hex(t.surface2)))
+                                            .child(div().h(px(5.0)).w(px(42.0)).rounded(px(2.0)).bg(hex(t.accent))),
+                                    ),
+                            ),
                     )
-                    .child(div().text_xs().text_color(hex(t.text)).child(t.name)),
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1p5()
+                            .gap_1()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hex(t.text))
+                                    .truncate()
+                                    .child(t.name),
+                            )
+                            .when(selected, |el| {
+                                el.child(Icon::new(IconName::Check).xsmall().text_color(hex(t.accent)))
+                            }),
+                    ),
             );
         }
-        card(&p).child(heading(&p, "Appearance")).child(swatches)
+        card(&p).child(section_heading(&p, IconName::Palette, "Appearance")).child(swatches)
     }
 
     fn render_tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -189,7 +325,7 @@ impl DroidApp {
             }
         };
         card(&p)
-            .child(heading(&p, "scrcpy and adb"))
+            .child(section_heading(&p, IconName::Wrench, "scrcpy and adb"))
             .child(tool("scrcpy", &self.scrcpy_info))
             .child(tool("adb", &self.adb_info))
             .when_some(self.download.clone(), |el, (stage, percent)| {
@@ -210,11 +346,7 @@ impl DroidApp {
             ))
             .child(v_flex().gap_1().child(hint(&p, "Use another folder instead (empty = the managed install, then PATH):")).child(
                 h_flex().gap_2().child(div().flex_1().child(Input::new(&self.inputs.bin_dir).small())).child(Button::new("bin-dir-save").small().label("Apply").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    let dir = this.input_text(&this.inputs.bin_dir, cx);
-                    let value = (!dir.is_empty()).then_some(dir);
-                    droidiord_core::scrcpy::set_custom_bin_dir(value.clone());
-                    let _ = this.store.set_setting("bin_dir", &value);
-                    this.refresh_tools(window, cx);
+                    this.apply_bin_dir(window, cx);
                 }))),
             ))
     }
@@ -246,16 +378,25 @@ impl DroidApp {
                 ),
             )
             .into_any_element(),
-            UpdatePhase::Older(m) => hint(
-                &p,
-                format!(
-                    "The {} lane offers an older build ({} · {}). Switch lanes to go back to it.",
-                    lane_name(lane),
-                    m.version,
-                    m.short_commit()
-                ),
-            )
-            .into_any_element(),
+            UpdatePhase::Older(m) => {
+                let manifest = m.clone();
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(hint(
+                        &p,
+                        format!(
+                            "The {} lane offers an older build ({} · {}).",
+                            lane_name(lane),
+                            m.version,
+                            m.short_commit()
+                        ),
+                    ))
+                    .child(Button::new("upd-switch-older").small().label("Switch to this build").on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| this.download_update(manifest.clone(), window, cx),
+                    )))
+                    .into_any_element()
+            }
             UpdatePhase::NoBuildForThisComputer => {
                 hint(&p, format!("The {} lane has no build for {}.", lane_name(lane), self.build.target))
                     .into_any_element()
@@ -298,15 +439,16 @@ impl DroidApp {
         };
 
         let installed = self.is_installed_copy();
+        let lane_busy = matches!(self.update, UpdatePhase::Downloading { .. } | UpdatePhase::Installing);
         card(&p)
-            .child(heading(&p, "Updates"))
+            .child(section_heading(&p, IconName::Download, "Updates"))
             .child(row(&p, "This build", div().text_xs().child(crate::build_info::describe(&self.build))))
-            .child(row(&p, "Lane", select("lane", lanes, lane, set_lane)))
+            .child(row(&p, "Lane", select_opt("lane", lanes, lane, "Default", lane_busy, set_lane)))
             .child(status)
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Button::new("upd-check").small().label("Check now").disabled(matches!(self.update, UpdatePhase::Checking | UpdatePhase::Downloading { .. })).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.check_updates(window, cx))))
+                    .child(Button::new("upd-check").small().label("Check now").disabled(matches!(self.update, UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Installing)).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.check_updates(window, cx))))
                     .child(Switch::new("upd-on-start").label("Check at start").checked(self.update_settings.check_on_start).on_change(cx.listener(|this, v: &bool, _, cx| {
                         this.update_settings.check_on_start = *v;
                         this.save_update_settings();
@@ -326,6 +468,7 @@ impl DroidApp {
                 Button::new("install-here")
                     .small()
                     .label("Install on this computer")
+                    .loading(self.is_busy("install"))
                     .disabled(installed)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.install_here(window, cx))),
             ))
@@ -334,14 +477,16 @@ impl DroidApp {
 
     fn render_data(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = theme::palette(cx);
-        let omegui = Store::omegui_database_path();
+        let omegui = self.omegui_db_path.is_some();
+        let data_dir = self.cached_data_dir.clone();
+        let importing = self.is_busy("data-import");
         card(&p)
-            .child(heading(&p, "Data"))
+            .child(section_heading(&p, IconName::HardDrive, "Data"))
             .child(hint(
                 &p,
                 format!(
                     "Folder: {}{}",
-                    droidiord_core::paths::data_dir().display(),
+                    data_dir.display(),
                     if droidiord_core::portable::is_portable() { " (portable)" } else { "" }
                 ),
             ))
@@ -359,25 +504,70 @@ impl DroidApp {
                         Button::new("data-restore")
                             .small()
                             .label("Restore…")
+                            .loading(importing)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.import_backup(window, cx))),
                     )
-                    .child(Button::new("data-open").small().ghost().label("Open data folder").on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| cx.open_with_system(&droidiord_core::paths::data_dir())),
-                    ))
+                    .child(
+                        Button::new("data-open")
+                            .small()
+                            .ghost()
+                            .label("Open data folder")
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&data_dir))),
+                    )
                     .child(Button::new("data-pictures").small().ghost().label("Open screenshots").on_click(
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             cx.open_with_system(&droidiord_core::paths::pictures_dir())
                         }),
                     ))
-                    .when(omegui.is_some(), |el| {
+                    .when(omegui, |el| {
                         el.child(
-                            Button::new("data-omegui").small().primary().label("Import from OMEGUI").on_click(
-                                cx.listener(|this, _: &ClickEvent, window, cx| this.import_omegui(window, cx)),
-                            ),
+                            Button::new("data-omegui")
+                                .small()
+                                .primary()
+                                .label("Import from OMEGUI")
+                                .loading(importing)
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| this.import_omegui(window, cx)),
+                                ),
                         )
                     }),
             )
             .child(hint(&p, "Backups use OMEGUI's format, so OMEGUI backups restore here too."))
+    }
+
+    fn render_doctor_checks(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        use droidiord_core::system::DoctorLevel;
+        let p = theme::palette(cx);
+        let checks = self.doctor_checks.as_ref()?;
+        let mut list = v_flex()
+            .gap_1p5()
+            .p_2()
+            .rounded(px(8.0))
+            .bg(alpha(gpui_kit::black(), 0.25))
+            .border_1()
+            .border_color(alpha(p.border, 0.8));
+        for c in checks {
+            let (icon, color) = match c.level {
+                DoctorLevel::Ok => (IconName::CircleCheck, theme::emerald()),
+                DoctorLevel::Warn => (IconName::TriangleAlert, theme::amber()),
+                DoctorLevel::Fail => (IconName::CircleX, theme::rose()),
+            };
+            list = list.child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().pt(px(1.0)).flex_none().child(Icon::new(icon).xsmall().text_color(color)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.0))
+                            .child(div().text_xs().text_color(p.text).child(c.title.clone()))
+                            .when_some(c.hint.clone(), |el, h| el.child(hint(&p, h))),
+                    ),
+            );
+        }
+        Some(list)
     }
 
     fn render_diagnostics(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -385,27 +575,61 @@ impl DroidApp {
         let programs = vec![("adb".to_string(), "adb".to_string()), ("scrcpy".to_string(), "scrcpy".to_string())];
         let set_program = picker(cx, |app, v, _, _| app.console_program = if v == "scrcpy" { "scrcpy" } else { "adb" });
         let mono = gpui_kit::component::ActiveTheme::theme(&**cx).mono_font_family.clone();
+        let doctor_view = self.render_doctor_checks(cx);
         card(&p)
-            .child(heading(&p, "Diagnostics console"))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(section_heading(&p, IconName::Terminal, "Diagnostics console"))
+                    .child(
+                        Button::new("doctor-run")
+                            .xsmall()
+                            .icon(IconName::Stethoscope)
+                            .label("Run Doctor")
+                            .loading(self.is_busy("doctor"))
+                            .tooltip("Check scrcpy, Platform Tools, adb port 5037, data folder, and connected devices")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run_doctor(window, cx))),
+                    ),
+            )
+            .children(doctor_view)
             .child(
                 h_flex()
                     .gap_2()
                     .child(select("console-program", programs, self.console_program, set_program))
-                    .child(div().flex_1().child(Input::new(&self.inputs.console_args).small()))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.inputs.console_args)
+                                .small()
+                                .prefix(Icon::new(IconName::Terminal).xsmall())
+                                .cleanable(true),
+                        ),
+                    )
                     .child(
                         Button::new("console-run")
                             .small()
                             .primary()
+                            .icon(IconName::Play)
                             .label("Run")
                             .loading(self.is_busy("console"))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run_console(window, cx))),
                     )
                     .child(Button::new("console-kill").small().danger().label("Restart adb").on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| {
-                            this.run(window, cx, droidiord_core::adb::kill_server(), |app, _, window, cx| {
-                                app.info(window, cx, "adb server stopped; it restarts on the next command.");
-                                app.refresh_devices(window, cx);
-                            });
+                            this.confirm(
+                                window,
+                                cx,
+                                "Restart the adb server?".to_string(),
+                                "Active mirror sessions and file copies will disconnect while adb restarts."
+                                    .to_string(),
+                                "Restart",
+                                |app, window, cx| {
+                                    app.run(window, cx, droidiord_core::adb::kill_server(), |app, _, window, cx| {
+                                        app.info(window, cx, "adb server stopped; it restarts on the next command.");
+                                        app.refresh_devices(window, cx);
+                                    });
+                                },
+                            );
                         },
                     ))),
             )
@@ -444,14 +668,8 @@ impl DroidApp {
                 col = col.child(
                     h_flex()
                         .gap_3()
-                        .child(
-                            div()
-                                .w(px(140.0))
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.accent)
-                                .child(keys.to_string()),
-                        )
+                        .items_center()
+                        .child(div().w(px(164.0)).flex_none().child(Kbd::label(keys.to_string())))
                         .child(div().text_xs().child(action.to_string())),
                 );
             }
@@ -460,7 +678,7 @@ impl DroidApp {
         let global: Vec<(String, &str)> = Hotkey::ALL.iter().map(|k| (k.keys(), k.label())).collect();
         let global: Vec<(&str, &str)> = global.iter().map(|(keys, label)| (keys.as_str(), *label)).collect();
         card(&p)
-            .child(heading(&p, "Keyboard shortcuts"))
+            .child(section_heading(&p, IconName::Keyboard, "Keyboard shortcuts"))
             .child(hint(&p, "Anywhere in Windows, even when another program has the focus:"))
             .child(list(&global))
             .child(hint(&p, format!("{} (window focused):", brand::NAME)))

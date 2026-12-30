@@ -26,12 +26,14 @@ pub mod keycode {
     pub const WAKEUP: u32 = 224;
 }
 
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
 /// Capture the screen as PNG bytes (`adb exec-out screencap -p`).
 pub async fn capture_png(serial: &str) -> Result<Vec<u8>> {
     let adb = require_adb()?;
     let output = tokio_command(&adb).args(["-s", serial, "exec-out", "screencap", "-p"]).output().await?;
 
-    if !output.status.success() || output.stdout.len() < 8 {
+    if !output.status.success() || !output.stdout.starts_with(PNG_MAGIC) {
         return Err(Error::other("screencap failed: the device may be locked or offline"));
     }
     Ok(output.stdout)
@@ -41,8 +43,10 @@ pub async fn capture_png(serial: &str) -> Result<Vec<u8>> {
 pub async fn take_screenshot(serial: &str) -> Result<PathBuf> {
     let png = capture_png(serial).await?;
     let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let path = crate::paths::pictures_dir().join(format!("screenshot_{timestamp}.png"));
-    std::fs::write(&path, png)?;
+    let safe_serial = crate::files::sanitize_local_filename(serial);
+    let name = format!("screenshot_{safe_serial}_{timestamp}.png");
+    let path = crate::files::free_path(&crate::paths::pictures_dir(), &name);
+    tokio::fs::write(&path, png).await?;
     Ok(path)
 }
 
@@ -72,11 +76,30 @@ pub struct DeviceTelemetry {
     pub battery_status: Option<String>,
     pub battery_temp: Option<f32>,
     pub is_charging: Option<bool>,
+    #[serde(default)]
+    pub battery_voltage_mv: Option<u32>,
+    #[serde(default)]
+    pub battery_health: Option<String>,
+    #[serde(default)]
+    pub battery_technology: Option<String>,
+    #[serde(default)]
+    pub battery_plugged: Option<String>,
     pub model: Option<String>,
     pub android_version: Option<String>,
     pub sdk_version: Option<u32>,
     pub screen_resolution: Option<String>,
     pub oneui_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct BatteryInfo {
+    pub level: Option<u32>,
+    pub status: Option<String>,
+    pub temp_c: Option<f32>,
+    pub voltage_mv: Option<u32>,
+    pub health: Option<String>,
+    pub technology: Option<String>,
+    pub plugged: Option<String>,
 }
 
 async fn adb_lossy(adb: &str, serial: &str, args: &[&str]) -> String {
@@ -99,7 +122,7 @@ fn get_prop(props: &str, key: &str) -> Option<String> {
     })
 }
 
-pub(crate) fn parse_battery(dump: &str) -> (Option<u32>, Option<String>, Option<f32>) {
+pub(crate) fn parse_battery(dump: &str) -> BatteryInfo {
     let field = |name: &str| dump.lines().find_map(|l| l.trim().strip_prefix(name)).map(str::trim);
     let level = field("level:").and_then(|v| v.parse::<u32>().ok());
     let status = field("status:").map(|v| {
@@ -112,28 +135,60 @@ pub(crate) fn parse_battery(dump: &str) -> (Option<u32>, Option<String>, Option<
         }
         .to_string()
     });
-    let temp = field("temperature:").and_then(|v| v.parse::<f32>().ok()).map(|t| t / 10.0);
-    (level, status, temp)
+    let temp_c = field("temperature:").and_then(|v| v.parse::<f32>().ok()).map(|t| t / 10.0);
+    let voltage_mv = field("voltage:")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| if v > 100_000 { v / 1000 } else { v });
+    let health = field("health:").and_then(|v| match v {
+        "2" => Some("Good"),
+        "3" => Some("Overheat"),
+        "4" => Some("Dead"),
+        "5" => Some("Over voltage"),
+        "6" => Some("Failure"),
+        "7" => Some("Cold"),
+        "1" => Some("Unknown"),
+        _ => None,
+    });
+    let technology = field("technology:").filter(|s| !s.is_empty()).map(str::to_string);
+    let is_true = |key: &str| field(key).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let plugged = if is_true("AC powered:") {
+        Some("AC".to_string())
+    } else if is_true("USB powered:") {
+        Some("USB".to_string())
+    } else if is_true("Wireless powered:") {
+        Some("Wireless".to_string())
+    } else if dump.contains("AC powered:") || dump.contains("USB powered:") || dump.contains("Wireless powered:") {
+        Some("Battery".to_string())
+    } else {
+        None
+    };
+    BatteryInfo { level, status, temp_c, voltage_mv, health: health.map(str::to_string), technology, plugged }
 }
 
 /// Battery, model, Android version and screen size, read over adb.
 pub async fn get_telemetry(serial: &str) -> Result<DeviceTelemetry> {
     let adb = require_adb()?;
 
-    let battery = adb_lossy(&adb, serial, &["shell", "dumpsys", "battery"]).await;
-    let (battery_level, battery_status, battery_temp) = parse_battery(&battery);
-    let is_charging = battery_status.as_deref().map(|s| s == "Charging" || s == "Full");
-
-    let props = adb_lossy(&adb, serial, &["shell", "getprop"]).await;
-    let size = adb_lossy(&adb, serial, &["shell", "wm", "size"]).await;
+    let (battery, props, size) = tokio::join!(
+        adb_lossy(&adb, serial, &["shell", "dumpsys", "battery"]),
+        adb_lossy(&adb, serial, &["shell", "getprop"]),
+        adb_lossy(&adb, serial, &["shell", "wm", "size"]),
+    );
+    let b = parse_battery(&battery);
+    let is_charging = b.status.as_deref().map(|s| s == "Charging" || s == "Full");
     let screen_resolution =
         size.lines().find_map(|l| l.trim().strip_prefix("Physical size:").map(|s| s.trim().to_string()));
 
     Ok(DeviceTelemetry {
-        battery_level,
-        battery_status,
-        battery_temp,
+        battery_level: b.level,
+        battery_status: b.status,
+        battery_temp: b.temp_c,
         is_charging,
+        battery_voltage_mv: b.voltage_mv,
+        battery_health: b.health,
+        battery_technology: b.technology,
+        battery_plugged: b.plugged,
         model: get_prop(&props, "ro.product.model"),
         android_version: get_prop(&props, "ro.build.version.release"),
         sdk_version: get_prop(&props, "ro.build.version.sdk").and_then(|s| s.parse().ok()),
@@ -182,20 +237,17 @@ pub async fn get_clipboard(serial: &str) -> Result<String> {
     Ok(text)
 }
 
-/// Set the device clipboard. When the clipboard service refuses, the text is
-/// typed into the focused field instead.
+/// Set the device clipboard. Uses `cmd clipboard set-text` when available,
+/// falling back to typing into the focused field on older Android builds.
 pub async fn set_clipboard(serial: &str, text: &str) -> Result<()> {
-    let adb = require_adb()?;
-    let output = tokio_command(&adb)
-        .args(["-s", serial, "shell", "service", "call", "clipboard", "2", "i32", "1", "s16", text])
-        .output()
-        .await?;
-
-    if combined_output(&output).contains("Exception") {
-        let escaped = text.replace(' ', "%s").replace('\'', "\\'");
-        let _ = tokio_command(&adb).args(["-s", serial, "shell", "input", "text", &escaped]).output().await;
+    if text.contains('\0') {
+        return Err(Error::other("text cannot contain NUL bytes"));
     }
-    Ok(())
+    let command = format!("cmd clipboard set-text {}", crate::files::sh_quote(text));
+    if run_shell(serial, &command).await.is_ok() {
+        return Ok(());
+    }
+    send_text(serial, text).await
 }
 
 async fn input(serial: &str, what: &str, args: &[String]) -> Result<()> {
@@ -226,8 +278,11 @@ pub async fn send_swipe(serial: &str, x1: u32, y1: u32, x2: u32, y2: u32, durati
 
 /// Type text into the focused field (`input text`).
 pub async fn send_text(serial: &str, text: &str) -> Result<()> {
-    let escaped = text.replace(' ', "%s").replace('\'', "\\'");
-    input(serial, "text", &[escaped]).await
+    if text.contains('\0') {
+        return Err(Error::other("text cannot contain NUL bytes"));
+    }
+    let command = format!("input text {}", crate::files::sh_quote(&text.replace(' ', "%s")));
+    run_shell(serial, &command).await.map(drop)
 }
 
 /// `adb -s <serial> shell <command>`; stdout and stderr joined.
@@ -266,10 +321,40 @@ mod tests {
 
     #[test]
     fn parses_battery_dump() {
-        let dump = "Current Battery Service state:\n  level: 87\n  status: 2\n  temperature: 312\n";
-        let (level, status, temp) = parse_battery(dump);
-        assert_eq!(level, Some(87));
-        assert_eq!(status.as_deref(), Some("Charging"));
-        assert_eq!(temp, Some(31.2));
+        let dump = "\
+Current Battery Service state:
+  AC powered: false
+  USB powered: true
+  Wireless powered: false
+  status: 2
+  health: 2
+  level: 87
+  voltage: 4182
+  temperature: 312
+  technology: Li-ion
+";
+        let b = parse_battery(dump);
+        assert_eq!(b.level, Some(87));
+        assert_eq!(b.status.as_deref(), Some("Charging"));
+        assert_eq!(b.temp_c, Some(31.2));
+        assert_eq!(b.voltage_mv, Some(4182));
+        assert_eq!(b.health.as_deref(), Some("Good"));
+        assert_eq!(b.technology.as_deref(), Some("Li-ion"));
+        assert_eq!(b.plugged.as_deref(), Some("USB"));
+    }
+
+    #[test]
+    fn normalizes_microvolt_battery_and_reports_health_and_unplugged() {
+        let dump = "\
+  AC powered: false
+  USB powered: false
+  Wireless powered: false
+  health: 3
+  voltage: 3850000
+";
+        let b = parse_battery(dump);
+        assert_eq!(b.voltage_mv, Some(3850));
+        assert_eq!(b.health.as_deref(), Some("Overheat"));
+        assert_eq!(b.plugged.as_deref(), Some("Battery"));
     }
 }

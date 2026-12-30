@@ -44,6 +44,20 @@ fn main() -> ExitCode {
             _ => ExitCode::FAILURE,
         };
     }
+    if args.first().map(String::as_str) == Some("--doctor") {
+        portable::init();
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            eprintln!("could not start async runtime for diagnostics");
+            return ExitCode::FAILURE;
+        };
+        let checks = rt.block_on(async {
+            let devices = droidiord_core::adb::list_devices().await.unwrap_or_default();
+            droidiord_core::system::run_doctor(&devices).await
+        });
+        print!("{}", droidiord_core::system::format_doctor_report(&checks));
+        let failed = checks.iter().any(|c| c.level == droidiord_core::system::DoctorLevel::Fail);
+        return if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+    }
     if args.first().map(String::as_str) == Some("--install") {
         let facts = build_info::facts();
         let result = std::env::current_exe()
@@ -61,6 +75,7 @@ fn main() -> ExitCode {
         };
     }
 
+    let just_updated = args.iter().any(|a| a == "--updated");
     portable::init();
     droidiord_core::panic_log::install();
     let log_file = droidiord_core::init_logging();
@@ -92,7 +107,7 @@ fn main() -> ExitCode {
     let theme_id: String = store.setting_or("theme", "amoled".to_string());
 
     let quit_core = core.clone();
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         theme::apply(&theme_id, cx);
         app::bind_keys(cx);
@@ -103,11 +118,12 @@ fn main() -> ExitCode {
             ..Default::default()
         };
         let open = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| app::DroidApp::new(core, events, store, store_error, window, cx))
+            cx.new(|cx| app::DroidApp::new(core, events, store, store_error, just_updated, window, cx))
         });
-        cx.spawn(async move |_| {
+        cx.spawn(async move |cx| {
             if let Err(e) = open.await {
                 tracing::error!(%e, "the main window did not open");
+                cx.update(|cx| cx.quit());
             }
         })
         .detach();

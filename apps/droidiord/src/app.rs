@@ -40,7 +40,27 @@ const EXIT_LINE: &str = "scrcpy exited with code";
 
 gpui_kit::actions!(
     droidiord,
-    [StartMirror, StopMirror, TakeScreenshot, ToggleLogs, OpenSettings, TogglePalette, ToggleDesktopMode, NextPane]
+    [
+        StartMirror,
+        StopMirror,
+        TakeScreenshot,
+        ToggleLogs,
+        OpenSettings,
+        TogglePalette,
+        ToggleDesktopMode,
+        NextPane,
+        SnapPaneLeft,
+        SnapPaneRight,
+        SnapPaneMaximize,
+        SnapPaneRestore,
+        ToggleSidebar,
+        TabMirror,
+        TabDesktop,
+        TabApps,
+        TabFiles,
+        TabWall,
+        TabSettings
+    ]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -49,6 +69,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", gpui_kit::NoAction, Some(crate::phone_window::KEY_CONTEXT)),
         KeyBinding::new("shift-tab", gpui_kit::NoAction, Some(crate::phone_window::KEY_CONTEXT)),
         KeyBinding::new("alt-`", NextPane, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-shift-left", SnapPaneLeft, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-shift-right", SnapPaneRight, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-shift-up", SnapPaneMaximize, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-shift-down", SnapPaneRestore, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-m", StartMirror, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-x", StopMirror, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-s", TakeScreenshot, Some(KEY_CONTEXT)),
@@ -57,6 +81,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k", TogglePalette, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-p", TogglePalette, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-d", ToggleDesktopMode, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-b", ToggleSidebar, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-1", TabMirror, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-2", TabDesktop, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-3", TabApps, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-4", TabFiles, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-5", TabWall, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-6", TabSettings, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -81,6 +112,18 @@ impl Tab {
             Tab::Files => "Files",
             Tab::Wall => "Device wall",
             Tab::Settings => "Settings",
+        }
+    }
+
+    pub fn icon(self) -> gpui_kit::assets::IconName {
+        use gpui_kit::assets::IconName;
+        match self {
+            Tab::Mirror => IconName::MonitorPlay,
+            Tab::Desktop => IconName::LayoutDashboard,
+            Tab::Apps => IconName::LayoutGrid,
+            Tab::Files => IconName::FolderOpen,
+            Tab::Wall => IconName::Grid2x2,
+            Tab::Settings => IconName::Settings,
         }
     }
 }
@@ -114,6 +157,7 @@ pub enum Modal {
     SavePreset,
     RenamePreset(String),
     NewFolder,
+    RenameFolder(String),
     /// Text for a phone notification's reply button (through the companion app).
     Reply {
         serial: String,
@@ -141,6 +185,7 @@ pub struct Inputs {
     pub modal_name: Entity<InputState>,
     pub log_search: Entity<InputState>,
     pub app_search: Entity<InputState>,
+    pub files_search: Entity<InputState>,
     pub alias: Entity<InputState>,
     pub encoder_override: Entity<InputState>,
     pub shell_command: Entity<InputState>,
@@ -175,6 +220,7 @@ pub struct DroidApp {
     pub record_quick: bool,
     pub presets: Vec<Preset>,
     pub selected_preset: Option<String>,
+    pub preset_dirty: bool,
     pub history: Vec<HistoryEntry>,
     pub reconnect: ReconnectSchedule,
     pub auto_launched: HashSet<String>,
@@ -193,6 +239,8 @@ pub struct DroidApp {
     pub discovered: Vec<DiscoveredDevice>,
     /// Emulators, WSA and stopped AVDs on this PC (`discovery::this_pc`).
     pub this_pc: droidiord_core::discovery::ThisPc,
+    /// AVDs started recently (suppressed from "On this PC" while booting).
+    pub starting_avds: HashMap<String, Instant>,
 
     // Layout.
     pub tab: Tab,
@@ -205,9 +253,15 @@ pub struct DroidApp {
     pub tray: Option<crate::tray::Tray>,
     pub hwnd: Option<isize>,
     pub window_shown: bool,
+    pub main_window_visible: bool,
+    pub last_deactivated: Option<Instant>,
     pub logs: Logbook,
     pub log_open: bool,
     pub log_level: Option<Level>,
+    pub sidebar_open: bool,
+    pub desk_side_open: bool,
+    pub desk_drawer_open: bool,
+    pub start_show_system: bool,
     pub show_advanced: bool,
     pub collapsed: HashSet<String>,
     pub overrides_open: bool,
@@ -235,14 +289,21 @@ pub struct DroidApp {
 
     // Device wall.
     pub wall_selection: HashSet<String>,
+    pub wall_user_cleared: bool,
     pub previews: HashMap<String, Arc<Image>>,
     pub wall_results: Vec<(String, Result<String, String>)>,
 
     // Settings.
     pub update: UpdatePhase,
     pub update_settings: droidiord_update::UpdateSettings,
+    pub update_gen: u64,
+    pub update_task: Option<Task<()>>,
+    pub is_installed_copy: bool,
+    pub omegui_db_path: Option<std::path::PathBuf>,
+    pub cached_data_dir: std::path::PathBuf,
     pub console_program: &'static str,
     pub console_output: Option<droidiord_core::system::CommandOutput>,
+    pub doctor_checks: Option<Vec<droidiord_core::system::DoctorCheck>>,
 
     pub inputs: Inputs,
     pub option_inputs: Vec<(&'static str, Entity<InputState>)>,
@@ -256,6 +317,7 @@ impl DroidApp {
         events: UnboundedReceiver<CoreEvent>,
         store: Arc<Store>,
         store_error: Option<String>,
+        just_updated: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -284,6 +346,7 @@ impl DroidApp {
             modal_name: input(window, cx, "Name", ""),
             log_search: input(window, cx, "Search logs…", ""),
             app_search: input(window, cx, "Search apps or package names…", ""),
+            files_search: input(window, cx, "Filter files in this folder…", ""),
             alias: input(window, cx, "Nickname, e.g. Work phone", ""),
             encoder_override: input(window, cx, "Auto", ""),
             shell_command: input(window, cx, "adb shell command, e.g. wm size", ""),
@@ -299,7 +362,7 @@ impl DroidApp {
 
         let mut subscriptions = Vec::new();
         // Re-render on typing for the inputs that filter what is shown.
-        for state in [&inputs.log_search, &inputs.app_search, &inputs.options_filter] {
+        for state in [&inputs.log_search, &inputs.app_search, &inputs.files_search, &inputs.options_filter] {
             subscriptions.push(cx.subscribe(state, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -324,15 +387,23 @@ impl DroidApp {
                 }
             },
         ));
-        for (state, action) in
-            [(&inputs.ip, 0u8), (&inputs.port, 0), (&inputs.pair_code, 1), (&inputs.shell_command, 2)]
-        {
+        for (state, action) in [
+            (&inputs.ip, 0u8),
+            (&inputs.port, 0),
+            (&inputs.pair_address, 1),
+            (&inputs.pair_code, 1),
+            (&inputs.shell_command, 2),
+            (&inputs.console_args, 3),
+            (&inputs.bin_dir, 4),
+        ] {
             subscriptions.push(cx.subscribe_in(state, window, move |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     match action {
                         0 => this.wireless_connect(window, cx),
                         1 => this.wireless_pair(window, cx),
-                        _ => this.wall_run_shell(window, cx),
+                        2 => this.wall_run_shell(window, cx),
+                        3 => this.run_console(window, cx),
+                        _ => this.apply_bin_dir(window, cx),
                     }
                 }
             }));
@@ -363,12 +434,37 @@ impl DroidApp {
             }
         }
 
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            if this.desk.on {
+                this.fit_panes(window, cx);
+            }
+        }));
+        subscriptions.push(cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            this.main_window_visible = visibility.is_visible();
+            if !this.desk.panes.is_empty() {
+                this.sync_pane_visibility(cx);
+            }
+        }));
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.last_deactivated = Some(Instant::now());
+                if this.desk.clear_drag() {
+                    cx.notify();
+                }
+            }
+        }));
+
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         window.on_window_should_close(cx, |_, cx| {
             cx.quit();
             true
         });
+
+        let is_installed_copy =
+            std::env::current_exe().map(|e| droidiord_update::install::is_installed(&e)).unwrap_or(false);
+        let omegui_db_path = Store::omegui_database_path();
+        let cached_data_dir = droidiord_core::paths::data_dir();
 
         let mut app = Self {
             core,
@@ -391,6 +487,7 @@ impl DroidApp {
             record_quick: false,
             presets,
             selected_preset: default_preset.map(|p| p.id),
+            preset_dirty: false,
             history,
             reconnect: ReconnectSchedule::default(),
             auto_launched: HashSet::new(),
@@ -404,6 +501,7 @@ impl DroidApp {
             pairing: None,
             discovered: Vec::new(),
             this_pc: Default::default(),
+            starting_avds: HashMap::new(),
             tab: Tab::Mirror,
             busy: HashSet::new(),
             modal: None,
@@ -412,9 +510,15 @@ impl DroidApp {
             tray: None,
             hwnd: None,
             window_shown: true,
+            main_window_visible: true,
+            last_deactivated: None,
             logs: Logbook::default(),
             log_open: false,
             log_level: None,
+            sidebar_open: true,
+            desk_side_open: true,
+            desk_drawer_open: false,
+            start_show_system: false,
             show_advanced: false,
             collapsed: collapsed.into_iter().collect(),
             overrides_open: false,
@@ -430,21 +534,31 @@ impl DroidApp {
             desk: Default::default(),
             apps_include_system: false,
             wall_selection: HashSet::new(),
+            wall_user_cleared: false,
             previews: HashMap::new(),
             wall_results: Vec::new(),
             update: UpdatePhase::NotChecked,
             update_settings,
+            update_gen: 0,
+            update_task: None,
+            is_installed_copy,
+            omegui_db_path,
+            cached_data_dir,
             console_program: "adb",
             console_output: None,
+            doctor_checks: None,
             inputs,
             option_inputs,
             _subscriptions: subscriptions,
             _tasks: Vec::new(),
         };
         app.show_advanced = app.store.setting_or("options.advanced", false);
+        app.sidebar_open = app.store.setting_or("ui.sidebar", true);
+        app.desk_side_open = app.store.setting_or("ui.desk_side", true);
         app.shell = app.store.shell_for(None);
         droidiord_core::hotkeys::start(&app.core);
         app.start_tray(window, cx);
+        app.sync_tray();
 
         // The backend's events, batched: one update and one render per burst.
         let pump = cx.spawn_in(window, async move |this, cx| {
@@ -465,13 +579,30 @@ impl DroidApp {
                 }
             }
         });
-        // The taskbar clock, and the phone feed's poll.
+        // Drives `ReconnectSchedule` debounce & 60 s timeout even without extra adb events.
+        let reconnect_tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update_in(cx, |app, window, cx| {
+                    if app.reconnect.has_pending() {
+                        app.run_reconnect_actions(window, cx);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        // The taskbar clock (redraw only when visible), and the phone feed's poll.
         let clock = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(10)).await;
                 let tick = this.update_in(cx, |app, window, cx| {
                     app.poll_phone_feed(window, cx);
-                    cx.notify();
+                    if app.desk.on || app.tab == Tab::Desktop {
+                        cx.notify();
+                    }
                 });
                 if tick.is_err() {
                     break;
@@ -479,6 +610,7 @@ impl DroidApp {
             }
         });
         app._tasks.push(pump);
+        app._tasks.push(reconnect_tick);
         app._tasks.push(clock);
 
         if let Some(error) = store_error {
@@ -495,7 +627,7 @@ impl DroidApp {
         app.refresh_tools(window, cx);
         app.refresh_devices(window, cx);
         app.find_local_targets(window, cx);
-        crate::updates::on_start(&mut app, window, cx);
+        crate::updates::on_start(&mut app, just_updated, window, cx);
         app
     }
 
@@ -524,6 +656,7 @@ impl DroidApp {
     }
 
     /// Like [`Self::run`], with a busy flag shown on the button that started it.
+    /// Clears the busy flag even if the backend task panicked.
     pub fn run_busy<T, F>(
         &mut self,
         key: &'static str,
@@ -539,10 +672,19 @@ impl DroidApp {
             return;
         }
         cx.notify();
-        self.run(window, cx, future, move |app, value, window, cx| {
-            app.busy.remove(key);
-            done(app, value, window, cx);
-        });
+        let handle = self.core.spawn(future);
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy.remove(key);
+                match outcome {
+                    Ok(value) => done(app, value, window, cx),
+                    Err(e) => app.error(window, cx, format!("Background task ({key}) failed: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn is_busy(&self, key: &str) -> bool {
@@ -610,6 +752,7 @@ impl DroidApp {
                 } else {
                     self.running.remove(&serial);
                 }
+                self.sync_tray();
             }
             CoreEvent::MirrorExit { serial, code } => self.on_mirror_exit(serial, code, window, cx),
             CoreEvent::DexChanged => self.dex_windows = droidiord_core::dex::list(&self.core),
@@ -651,8 +794,13 @@ impl DroidApp {
             // An emulator started or stopped, or a target was connected: offer what is left.
             self.find_local_targets(window, cx);
         }
-        for serial in came_back {
-            self.reconnect_app_windows(&serial, window, cx);
+        for serial in &came_back {
+            self.reconnect_app_windows(serial, window, cx);
+            if self.selected.as_deref() == Some(serial.as_str()) {
+                self.probe_device(serial, false, window, cx);
+                self.refresh_telemetry(serial, window, cx);
+                self.load_tab_data(window, cx);
+            }
         }
 
         // Keep a selection: the previous one if still there, else the first device.
@@ -664,18 +812,7 @@ impl DroidApp {
             }
         }
 
-        // Reconnect dropped mirrors.
-        for action in self.reconnect.on_devices(&self.devices, Instant::now()) {
-            match action {
-                ReconnectAction::Restart { serial, config } => {
-                    self.info(window, cx, format!("{} is back: reconnecting the mirror…", self.device_label(&serial)));
-                    self.start_mirror_with(*config, window, cx);
-                }
-                ReconnectAction::GaveUp { serial } => {
-                    self.warn(window, cx, format!("Gave up waiting for {} to come back.", self.device_label(&serial)));
-                }
-            }
-        }
+        self.run_reconnect_actions(window, cx);
 
         // Auto-mirror devices whose profile asks for it, once per connection.
         self.auto_launched.retain(|s| online.contains(s));
@@ -699,10 +836,31 @@ impl DroidApp {
             self.start_mirror_with(config, window, cx);
         }
 
-        // The wall's selection follows the online devices.
+        // The wall's selection and preview cache follow the online devices.
+        let gone: Vec<String> = self.previews.keys().filter(|s| !online.contains(*s)).cloned().collect();
+        for serial in gone {
+            if let Some(old) = self.previews.remove(&serial) {
+                gpui_kit::ImageSource::from(old).remove_asset(cx);
+            }
+        }
         self.wall_selection.retain(|s| online.contains(s));
-        if self.wall_selection.is_empty() {
+        if self.wall_selection.is_empty() && !self.wall_user_cleared {
             self.wall_selection = online;
+        }
+        self.sync_tray();
+    }
+
+    fn run_reconnect_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for action in self.reconnect.on_devices(&self.devices, Instant::now()) {
+            match action {
+                ReconnectAction::Restart { serial, config } => {
+                    self.info(window, cx, format!("{} is back: reconnecting the mirror…", self.device_label(&serial)));
+                    self.start_mirror_with(*config, window, cx);
+                }
+                ReconnectAction::GaveUp { serial } => {
+                    self.warn(window, cx, format!("Gave up waiting for {} to come back.", self.device_label(&serial)));
+                }
+            }
         }
     }
 
@@ -719,15 +877,20 @@ impl DroidApp {
             return;
         };
 
-        // The device's default preset, else the current settings; then its overrides.
+        // Load the device's default preset as the clean base config (do NOT bake per-device
+        // overrides into `self.config`; `launch_config_for` applies them dynamically).
         let profile = self.profiles.get(&serial).cloned();
-        let base = profile
+        if let Some(preset) = profile
             .as_ref()
             .and_then(|p| p.default_preset_id.as_ref())
             .and_then(|id| self.presets.iter().find(|p| &p.id == id))
-            .map(|p| p.config.clone())
-            .unwrap_or_else(|| self.config.clone());
-        self.config = presets::launch_config(&base, &serial, profile.as_ref());
+            .cloned()
+        {
+            self.config = preset.config;
+            self.selected_preset = Some(preset.id);
+            self.preset_dirty = false;
+        }
+        self.config.serial = None;
         self.sync_option_inputs(window, cx);
         let alias = profile.as_ref().and_then(|p| p.alias.clone()).unwrap_or_default();
         let encoder = profile
@@ -751,9 +914,15 @@ impl DroidApp {
     pub fn load_tab_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.poll_phone_feed(window, cx);
         self.load_files_if_needed(window, cx);
+        if self.tab == Tab::Settings && self.doctor_checks.is_none() {
+            self.run_doctor(window, cx);
+        }
         if let Some(serial) = self.selected.clone()
             && self.devices.iter().any(|d| d.serial == serial && d.is_online())
         {
+            if self.tab == Tab::Apps && !self.device_apps.contains_key(&serial) {
+                self.load_apps(&serial, true, window, cx);
+            }
             self.load_app_icons(&serial, window, cx);
         }
     }
@@ -804,6 +973,9 @@ impl DroidApp {
     }
 
     pub fn install_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy("tools") {
+            return;
+        }
         let core = self.core.clone();
         self.download = Some(("contacting GitHub".into(), 1));
         self.run_busy(
@@ -827,9 +999,21 @@ impl DroidApp {
 
     // ---- mirror sessions -------------------------------------------------------
 
-    /// The config the Start button would launch for `serial`.
+    /// The effective config the Start button would launch for `serial`.
+    /// When `serial` is not the selected device, starts from that device's default preset
+    /// (falling back to the current base config) so overrides never leak across devices.
     pub fn launch_config_for(&self, serial: &str) -> ScrcpyConfig {
-        let mut config = presets::launch_config(&self.config, serial, self.profiles.get(serial));
+        let base = if self.selected.as_deref() == Some(serial) {
+            &self.config
+        } else {
+            self.profiles
+                .get(serial)
+                .and_then(|p| p.default_preset_id.as_ref())
+                .and_then(|id| self.presets.iter().find(|p| &p.id == id))
+                .map(|p| &p.config)
+                .unwrap_or(&self.config)
+        };
+        let mut config = presets::launch_config(base, serial, self.profiles.get(serial));
         if self.record_quick && config.capture.record_path.as_deref().is_none_or(str::is_empty) {
             let format = config
                 .capture
@@ -839,6 +1023,32 @@ impl DroidApp {
                 .unwrap_or_else(|| "mp4".into());
             config.capture.record_path =
                 Some(droidiord_core::device::new_recording_path(&format).display().to_string());
+        }
+        config
+    }
+
+    /// Pure CLI-preview variant of [`Self::launch_config_for`] (never creates folders on disk).
+    pub fn preview_config_for(&self, serial: &str) -> ScrcpyConfig {
+        let base = if self.selected.as_deref() == Some(serial) {
+            &self.config
+        } else {
+            self.profiles
+                .get(serial)
+                .and_then(|p| p.default_preset_id.as_ref())
+                .and_then(|id| self.presets.iter().find(|p| &p.id == id))
+                .map(|p| &p.config)
+                .unwrap_or(&self.config)
+        };
+        let mut config = presets::launch_config(base, serial, self.profiles.get(serial));
+        if self.record_quick && config.capture.record_path.as_deref().is_none_or(str::is_empty) {
+            let format = config
+                .capture
+                .record_format
+                .clone()
+                .filter(|f| f == "mp4" || f == "mkv")
+                .unwrap_or_else(|| "mp4".into());
+            let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            config.capture.record_path = Some(format!("Videos/{}/recording_{stamp}.{format}", brand::NAME));
         }
         config
     }
@@ -903,10 +1113,6 @@ impl DroidApp {
         let encoder = profile.config_overrides.as_ref().and_then(|o| o.video_encoder.clone()).unwrap_or_default();
         self.profiles.insert(serial.to_string(), profile);
         if self.selected.as_deref() == Some(serial) {
-            for step in &steps {
-                step.apply(&mut self.config);
-            }
-            self.sync_option_inputs(window, cx);
             let input = self.inputs.encoder_override.clone();
             self.set_input(&input, &encoder, window, cx);
         }
@@ -930,12 +1136,13 @@ impl DroidApp {
         tail
     }
 
-    /// Exit code 1, or the phone's server dying right after the start: scrcpy
+    /// Quick exit code 1, or the phone's server dying right after the start: scrcpy
     /// reports that as a disconnect (code 2), e.g. for an unknown encoder.
     fn failed_to_start(&self, serial: &str, code: Option<i32>) -> bool {
         let quick = self.started_at.get(serial).is_some_and(|t| t.elapsed() < Duration::from_secs(10));
-        code == Some(1)
-            || (code == Some(2) && quick && self.attempt_output(serial).iter().any(|l| l.contains("[server] ERROR")))
+        quick
+            && (code == Some(1)
+                || (code == Some(2) && self.attempt_output(serial).iter().any(|l| l.contains("[server] ERROR"))))
     }
 
     /// After a start failure: launch again one step safer, or say why not.
@@ -966,6 +1173,7 @@ impl DroidApp {
 
     fn on_mirror_exit(&mut self, serial: String, code: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
         self.running.remove(&serial);
+        self.sync_tray();
         if self.failed_to_start(&serial, code) {
             self.retry_safer(&serial, window, cx);
             let code = code.unwrap_or(1);
@@ -1000,7 +1208,9 @@ impl DroidApp {
 
     pub fn set_option_value(&mut self, path: &str, value: serde_json::Value) {
         self.config = schema::set(&self.config, path, value);
-        self.selected_preset = None;
+        if self.selected_preset.is_some() {
+            self.preset_dirty = true;
+        }
     }
 
     fn set_option_text(&mut self, path: &str, text: &str) {
@@ -1018,12 +1228,10 @@ impl DroidApp {
         }
     }
 
-    pub fn load_config(&mut self, config: ScrcpyConfig, window: &mut Window, cx: &mut Context<Self>) {
-        let serial = self.selected.clone();
-        self.config = match serial {
-            Some(serial) => presets::launch_config(&config, &serial, self.profiles.get(&serial)),
-            None => config,
-        };
+    pub fn load_config(&mut self, mut config: ScrcpyConfig, window: &mut Window, cx: &mut Context<Self>) {
+        config.serial = None;
+        self.config = config;
+        self.preset_dirty = false;
         self.sync_option_inputs(window, cx);
         cx.notify();
     }
@@ -1039,10 +1247,8 @@ impl DroidApp {
         if let Err(e) = self.store.upsert_profile(&profile) {
             self.note(&format!("profile not saved: {e}"));
         }
-        if let Some(overrides) = &profile.config_overrides {
-            overrides.apply(&mut self.config);
-        }
         self.profiles.insert(serial, profile);
+        self.sync_tray();
         cx.notify();
     }
 
@@ -1056,13 +1262,29 @@ impl DroidApp {
     // ---- wireless --------------------------------------------------------------
 
     pub fn wireless_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ip = self.input_text(&self.inputs.ip, cx);
-        let port: u16 = self.input_text(&self.inputs.port, cx).parse().unwrap_or(5555);
-        if ip.is_empty() {
+        let raw_ip = self.input_text(&self.inputs.ip, cx);
+        let raw_port = self.input_text(&self.inputs.port, cx);
+        if raw_ip.is_empty() {
             self.wireless_error = Some("Enter an IP address.".into());
             cx.notify();
             return;
         }
+        let (ip, port_text) = match split_host_port(&raw_ip) {
+            Some((h, p)) => (h.to_string(), p.to_string()),
+            None => (raw_ip, raw_port),
+        };
+        let port: u16 = if port_text.is_empty() {
+            5555
+        } else {
+            match port_text.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    self.wireless_error = Some("Enter a valid port (1–65535).".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         self.wireless_error = None;
         let host = ip.clone();
         self.run_busy(
@@ -1072,7 +1294,11 @@ impl DroidApp {
             async move { droidiord_core::adb::connect(&host, port).await },
             move |app, result, window, cx| match result {
                 Ok(_) => {
-                    app.success(window, cx, format!("Connected to {ip}:{port}"));
+                    app.success(
+                        window,
+                        cx,
+                        format!("Connected to {}", droidiord_core::adb::format_host_port(&ip, port)),
+                    );
                     app.wireless_open = false;
                     app.refresh_devices(window, cx);
                 }
@@ -1102,7 +1328,7 @@ impl DroidApp {
             move |app, result, window, cx| match result {
                 Ok(_) => {
                     app.success(window, cx, "Paired. Now connect with the port shown under Wireless debugging.");
-                    let ip = address.split(':').next().unwrap_or("").to_string();
+                    let ip = split_host_port(&address).map(|(h, _)| h).unwrap_or(&address).to_string();
                     let ip_input = app.inputs.ip.clone();
                     app.set_input(&ip_input, &ip, window, cx);
                     app.wireless_tab = WirelessTab::Connect;
@@ -1116,6 +1342,7 @@ impl DroidApp {
     }
 
     pub fn start_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pairing = None;
         match droidiord_core::discovery::start_qr_pairing(&self.core) {
             Ok(qr) => {
                 self.qr = Some(Arc::new(qr));
@@ -1144,7 +1371,8 @@ impl DroidApp {
                 self.refresh_devices(window, cx);
             }
             PairingStage::Paired => {
-                if let Some(ip) = event.address.clone().filter(|a| !a.contains(':')) {
+                if let Some(raw) = event.address.clone() {
+                    let ip = split_host_port(&raw).map(|(h, _)| h.to_string()).unwrap_or(raw);
                     let ip_input = self.inputs.ip.clone();
                     self.set_input(&ip_input, &ip, window, cx);
                     self.wireless_tab = WirelessTab::Connect;
@@ -1178,7 +1406,9 @@ impl DroidApp {
 
     /// Look for emulators, WSA and stopped AVDs on this PC to offer in the device list.
     pub fn find_local_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_busy("local", window, cx, droidiord_core::discovery::this_pc(), |app, found, _, _| {
+        self.run_busy("local", window, cx, droidiord_core::discovery::this_pc(), |app, mut found, _, _| {
+            app.starting_avds.retain(|_, t| t.elapsed() < Duration::from_secs(90));
+            found.avds.retain(|avd| !app.starting_avds.contains_key(avd));
             app.this_pc = found;
         });
     }
@@ -1193,6 +1423,7 @@ impl DroidApp {
             async move { droidiord_core::emulator::start(&name).await },
             move |app, result, window, cx| match result {
                 Ok(()) => {
+                    app.starting_avds.insert(avd.clone(), Instant::now());
                     app.this_pc.avds.retain(|a| a != &avd);
                     app.info(window, cx, format!("Starting {avd}: it shows up in the list and is ready once booted."));
                 }
@@ -1408,27 +1639,46 @@ impl DroidApp {
     }
 
     pub fn open_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
-        let initial = match &modal {
+        self.palette_open = false;
+        let (initial, placeholder) = match &modal {
+            Modal::SavePreset => (String::new(), "e.g. Low-latency gaming"),
             Modal::RenamePreset(id) => {
-                self.presets.iter().find(|p| &p.id == id).map(|p| p.name.clone()).unwrap_or_default()
+                (self.presets.iter().find(|p| &p.id == id).map(|p| p.name.clone()).unwrap_or_default(), "Preset name")
             }
-            Modal::RenamePhoneFile { path, .. } => path.rsplit('/').next().unwrap_or_default().to_string(),
-            _ => String::new(),
+            Modal::NewFolder => (String::new(), "e.g. Work or Social"),
+            Modal::RenameFolder(id) => (
+                self.shell.grid_items.iter().find(|i| &i.id == id).map(|i| i.label.clone()).unwrap_or_default(),
+                "Folder name",
+            ),
+            Modal::Reply { .. } => (String::new(), "Write a reply…"),
+            Modal::RenamePhoneFile { path, .. } => {
+                (path.rsplit('/').next().unwrap_or_default().to_string(), "New name")
+            }
+            Modal::NewPhoneFolder { .. } => (String::new(), "Folder name"),
         };
         let input = self.inputs.modal_name.clone();
         self.set_input(&input, &initial, window, cx);
-        input.update(cx, |state, cx| state.focus(window, cx));
+        input.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx);
+            state.focus(window, cx);
+        });
         self.modal = Some(modal);
         cx.notify();
     }
 
     pub fn confirm_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.input_text(&self.inputs.modal_name, cx);
+        let needs_text = !matches!(self.modal, Some(Modal::SavePreset) | None);
+        if needs_text && name.is_empty() {
+            self.warn(window, cx, "Please enter a value.");
+            return;
+        }
         match self.modal.take() {
             Some(Modal::SavePreset) => match self.store.save_preset_as(&name, &self.config) {
                 Ok(preset) => {
                     self.success(window, cx, format!("Saved preset \"{}\"", preset.name));
                     self.selected_preset = Some(preset.id);
+                    self.preset_dirty = false;
                     self.reload_presets();
                 }
                 Err(e) => self.error(window, cx, format!("Failed to save the preset: {e}")),
@@ -1439,6 +1689,10 @@ impl DroidApp {
             },
             Some(Modal::NewFolder) => {
                 self.shell.create_folder(&name);
+                self.save_shell();
+            }
+            Some(Modal::RenameFolder(id)) => {
+                self.shell.rename_folder(&id, &name);
                 self.save_shell();
             }
             Some(Modal::Reply { serial, key, index }) => self.send_reply(serial, key, index, name, window, cx),
@@ -1481,10 +1735,10 @@ impl DroidApp {
     // ---- actions (keyboard) --------------------------------------------------------
 
     pub fn on_start_mirror(&mut self, _: &StartMirror, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(serial) = self.selected.clone()
-            && !self.running.contains(&serial)
+        if let Some(device) = self.selected_device().filter(|d| d.is_online()).cloned()
+            && !self.running.contains(&device.serial)
         {
-            self.start_mirror(&serial, window, cx);
+            self.start_mirror(&device.serial, window, cx);
         }
     }
 
@@ -1501,9 +1755,10 @@ impl DroidApp {
             // Through the tray's path: it also brings back a window hidden in the tray.
             Hotkey::ShowApp if self.hwnd.is_some() => self.show_window(true, window, cx),
             Hotkey::ShowApp => window.activate_window(),
-            Hotkey::ToggleMirror => match self.selected.clone() {
-                Some(serial) if self.running.contains(&serial) => self.on_stop_mirror(&StopMirror, window, cx),
-                Some(_) => self.on_start_mirror(&StartMirror, window, cx),
+            Hotkey::ToggleMirror => match self.selected_device().cloned() {
+                Some(d) if self.running.contains(&d.serial) => self.on_stop_mirror(&StopMirror, window, cx),
+                Some(d) if d.is_online() => self.on_start_mirror(&StartMirror, window, cx),
+                Some(_) => self.warn(window, cx, "The selected device is not ready yet."),
                 None => self.warn(window, cx, "Connect and select a device first."),
             },
             Hotkey::Screenshot => self.on_screenshot(&TakeScreenshot, window, cx),
@@ -1511,29 +1766,82 @@ impl DroidApp {
     }
 
     pub fn on_screenshot(&mut self, _: &TakeScreenshot, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(serial) = self.selected.clone() {
-            self.screenshot(serial, window, cx);
+        if let Some(device) = self.selected_device().filter(|d| d.is_online()).cloned() {
+            self.screenshot(device.serial, window, cx);
         }
     }
 
-    pub fn on_toggle_logs(&mut self, _: &ToggleLogs, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_toggle_logs(&mut self, _: &ToggleLogs, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_desktop_mode(false, window, cx);
         self.log_open = !self.log_open;
         cx.notify();
     }
 
-    pub fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        self.tab = Tab::Settings;
+    pub fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(Tab::Settings, window, cx);
+    }
+
+    pub fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        let _ = self.store.set_setting("ui.sidebar", &self.sidebar_open);
         cx.notify();
     }
 
+    pub fn switch_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_desktop_mode(false, window, cx);
+        self.modal = None;
+        self.palette_open = false;
+        self.tab = tab;
+        self.load_tab_data(window, cx);
+        cx.notify();
+    }
+
+    pub fn on_tab_mirror(&mut self, _: &TabMirror, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(Tab::Mirror, window, cx);
+    }
+
+    pub fn on_tab_desktop(&mut self, _: &TabDesktop, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(Tab::Desktop, window, cx);
+    }
+
+    pub fn on_tab_apps(&mut self, _: &TabApps, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(Tab::Apps, window, cx);
+    }
+
+    pub fn on_tab_files(&mut self, _: &TabFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(Tab::Files, window, cx);
+    }
+
+    pub fn on_tab_wall(&mut self, _: &TabWall, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(Tab::Wall, window, cx);
+    }
+
+    pub fn on_tab_settings(&mut self, _: &TabSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(Tab::Settings, window, cx);
+    }
+
     pub fn on_files_dropped(&mut self, paths: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab == Tab::Files
-            && let Some(serial) = self.selected.clone()
-        {
-            self.push_into_folder(serial, paths, window, cx);
+        let Some(device) = self.selected_device().filter(|d| d.is_online()).cloned() else {
+            self.warn(window, cx, "Connect an online device first.");
+            return;
+        };
+        if !self.desk.on && self.tab == Tab::Files {
+            self.push_into_folder(device.serial, paths, window, cx);
             return;
         }
-        let serials: Vec<String> = self.selected.iter().cloned().collect();
-        self.send_files(serials, paths, window, cx);
+        self.send_files(vec![device.serial], paths, window, cx);
     }
+}
+
+/// Splits `host:port` or `[ipv6]:port`, returning `None` if no explicit port is present.
+fn split_host_port(input: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = input.strip_prefix('[') {
+        let (host, after) = rest.split_once("]:")?;
+        return (!host.is_empty() && !after.is_empty()).then_some((host, after));
+    }
+    let (host, port) = input.rsplit_once(':')?;
+    if host.contains(':') || host.is_empty() || port.is_empty() {
+        return None;
+    }
+    Some((host, port))
 }

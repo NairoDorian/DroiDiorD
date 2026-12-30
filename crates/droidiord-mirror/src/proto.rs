@@ -280,11 +280,15 @@ impl VideoUnit {
         let mut header = [0u8; 12];
         r.read_exact(&mut header)?;
         if header[0] & 0x80 != 0 {
-            return Ok(VideoUnit::Session {
-                width: u32::from_be_bytes(header[4..8].try_into().unwrap()),
-                height: u32::from_be_bytes(header[8..12].try_into().unwrap()),
-                client_resized: header[3] & 1 != 0,
-            });
+            let width = u32::from_be_bytes(header[4..8].try_into().unwrap());
+            let height = u32::from_be_bytes(header[8..12].try_into().unwrap());
+            if width == 0 || height == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid session dimensions {width}x{height}"),
+                ));
+            }
+            return Ok(VideoUnit::Session { width, height, client_resized: header[3] & 1 != 0 });
         }
         let pts_flags = u64::from_be_bytes(header[0..8].try_into().unwrap());
         let len = u32::from_be_bytes(header[8..12].try_into().unwrap()) as usize;
@@ -422,5 +426,13 @@ mod tests {
             VideoUnit::read_from(&mut r).unwrap(),
             VideoUnit::Packet { config: true, key_frame: false, pts: 42, data: vec![7, 8, 9] }
         );
+    }
+
+    #[test]
+    fn rejects_zero_dimension_session_header() {
+        let zero_w = [0x80u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04, 0x38];
+        assert!(VideoUnit::read_from(&mut zero_w.as_slice()).is_err());
+        let zero_h = [0x80u8, 0, 0, 0, 0, 0, 0x04, 0x38, 0, 0, 0, 0];
+        assert!(VideoUnit::read_from(&mut zero_h.as_slice()).is_err());
     }
 }

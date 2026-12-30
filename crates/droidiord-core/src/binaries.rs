@@ -165,8 +165,14 @@ pub async fn install_latest(core: &Core) -> Result<PathBuf> {
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| Error::Other(format!("download: {e}")))?;
-    let total = response.content_length().unwrap_or(asset.size).max(1);
-    let mut bytes: Vec<u8> = Vec::with_capacity(total as usize);
+    let total = match response.content_length() {
+        Some(len) if len > MAX_ARCHIVE_BYTES => {
+            return Err(Error::Other(format!("{} is unexpectedly large ({len} bytes)", asset.name)));
+        }
+        Some(len) => len.max(1),
+        None => asset.size.max(1),
+    };
+    let mut bytes: Vec<u8> = Vec::with_capacity((total as usize).min(16 * 1024 * 1024));
     let mut last_percent = 0u8;
     while let Some(chunk) = response.chunk().await.map_err(|e| Error::Other(format!("download: {e}")))? {
         bytes.extend_from_slice(&chunk);
@@ -196,7 +202,9 @@ pub async fn install_latest(core: &Core) -> Result<PathBuf> {
     std::fs::create_dir_all(&staging)?;
     let is_targz = asset.name.ends_with(".tar.gz");
     let staging_for_task = staging.clone();
-    tokio::task::spawn_blocking(move || {
+    // Swap the new folder in only once it is complete. Only stop adb when replacing an
+    // existing managed install (avoid killing a shared adb server on first-time setup).
+    if let Err(e) = tokio::task::spawn_blocking(move || {
         if is_targz {
             extract_targz_flattened(&bytes, &staging_for_task)
         } else {
@@ -204,18 +212,24 @@ pub async fn install_latest(core: &Core) -> Result<PathBuf> {
         }
     })
     .await
-    .map_err(|e| Error::Other(format!("extract task: {e}")))??;
+    .map_err(|e| Error::Other(format!("extract task: {e}")))?
+    {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
 
-    // Swap the new folder in only once it is complete. adb may be running
-    // from the old folder, so stop it first: Windows locks running files.
-    crate::adb::kill_server().await.ok();
     let previous = dir.with_extension("previous");
     let _ = std::fs::remove_dir_all(&previous);
     if dir.exists() {
-        std::fs::rename(&dir, &previous)?;
+        crate::adb::kill_server().await.ok();
+        if let Err(e) = std::fs::rename(&dir, &previous) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e.into());
+        }
     }
     if let Err(e) = std::fs::rename(&staging, &dir) {
         let _ = std::fs::rename(&previous, &dir);
+        let _ = std::fs::remove_dir_all(&staging);
         return Err(e.into());
     }
     let _ = std::fs::remove_dir_all(&previous);
@@ -253,10 +267,17 @@ pub fn flattened_relative(raw: &str) -> Option<String> {
     Some(parts[1..].join("/"))
 }
 
+const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+
 fn extract_zip_flattened(bytes: &[u8], dest: &Path) -> Result<()> {
+    use std::io::Read;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut unpacked = 0u64;
     for i in 0..zip.len() {
         let mut file = zip.by_index(i)?;
+        if file.is_symlink() {
+            continue;
+        }
         let raw = file.name()?.to_string();
         let Some(relative) = flattened_relative(&raw) else { continue };
         let out = dest.join(&relative);
@@ -266,28 +287,42 @@ fn extract_zip_flattened(bytes: &[u8], dest: &Path) -> Result<()> {
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            let remaining = MAX_UNPACKED_BYTES.saturating_sub(unpacked);
             let mut outfile = std::fs::File::create(&out)?;
-            std::io::copy(&mut file, &mut outfile)?;
+            let written = std::io::copy(&mut (&mut file).take(remaining.saturating_add(1)), &mut outfile)?;
+            unpacked = unpacked.checked_add(written).ok_or_else(|| Error::other("archive exceeded the size limit"))?;
+            if unpacked > MAX_UNPACKED_BYTES {
+                return Err(Error::other("archive exceeded the size limit"));
+            }
         }
     }
     Ok(())
 }
 
 fn extract_targz_flattened(bytes: &[u8], dest: &Path) -> Result<()> {
+    use std::io::Read;
     let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
     let mut archive = tar::Archive::new(gz);
+    let mut unpacked = 0u64;
     for entry in archive.entries()? {
         let mut entry = entry?;
+        let entry_type = entry.header().entry_type();
         let raw = entry.path()?.to_string_lossy().into_owned();
         let Some(relative) = flattened_relative(&raw) else { continue };
         let out = dest.join(&relative);
-        if entry.header().entry_type().is_dir() {
+        if entry_type.is_dir() {
             std::fs::create_dir_all(&out)?;
-        } else {
+        } else if entry_type.is_file() {
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            entry.unpack(&out)?;
+            let remaining = MAX_UNPACKED_BYTES.saturating_sub(unpacked);
+            let mut outfile = std::fs::File::create(&out)?;
+            let written = std::io::copy(&mut (&mut entry).take(remaining.saturating_add(1)), &mut outfile)?;
+            unpacked = unpacked.checked_add(written).ok_or_else(|| Error::other("archive exceeded the size limit"))?;
+            if unpacked > MAX_UNPACKED_BYTES {
+                return Err(Error::other("archive exceeded the size limit"));
+            }
         }
     }
     Ok(())

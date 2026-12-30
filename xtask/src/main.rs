@@ -25,17 +25,25 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask lives in the workspace").to_path_buf()
 }
 
+/// Remove package-scoped CARGO_* variables injected by `cargo run` so nested cargo calls
+/// keep global settings (`CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS`, etc.) intact.
+fn clean_cargo_env(command: &mut Command) {
+    for (key, _) in std::env::vars() {
+        if key.starts_with("CARGO_PKG_")
+            || key.starts_with("CARGO_MANIFEST_")
+            || matches!(key.as_str(), "CARGO_CRATE_NAME" | "CARGO_BIN_NAME" | "CARGO_PRIMARY_PACKAGE")
+        {
+            command.env_remove(key);
+        }
+    }
+}
+
 /// Run a command from the workspace root; fail on a non-zero exit.
 fn run(program: &str, args: &[&str], envs: &[(&str, &str)]) -> Result<()> {
     println!("$ {program} {}", args.join(" "));
     let mut command = Command::new(program);
     command.args(args).current_dir(root());
-    // Inherited CARGO_* variables from `cargo run` confuse nested cargo calls.
-    for (key, _) in std::env::vars() {
-        if key.starts_with("CARGO_") && key != "CARGO_HOME" {
-            command.env_remove(key);
-        }
-    }
+    clean_cargo_env(&mut command);
     command.envs(envs.iter().copied());
     let status = command.status().with_context(|| format!("could not start {program}"))?;
     if !status.success() {
@@ -82,6 +90,12 @@ fn main() -> Result<()> {
     }
 }
 
+/// Extracts numeric version runs so `android-100` sorts after `android-37.0`.
+fn version_key(path: &Path) -> Vec<u64> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.split(|c: char| !c.is_ascii_digit()).filter_map(|part| part.parse::<u64>().ok()).collect()
+}
+
 /// The newest entry of an SDK folder such as `platforms` or `build-tools`.
 fn newest(dir: &Path) -> Result<PathBuf> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -89,8 +103,7 @@ fn newest(dir: &Path) -> Result<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .collect();
-    // shortcut: plain name order is right for today's names (android-37.0, 37.0.0); a 100+ version would sort first.
-    entries.sort();
+    entries.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then_with(|| a.file_name().cmp(&b.file_name())));
     entries.pop().ok_or_else(|| anyhow!("{} is empty", dir.display()))
 }
 
@@ -114,13 +127,18 @@ fn sdk_tool(tools: &Path, name: &str, java: bool) -> String {
     tools.join(file).display().to_string()
 }
 
-fn files_under(dir: PathBuf) -> Vec<String> {
+fn files_under(dir: PathBuf, ext: &str) -> Vec<String> {
     let (mut files, mut dirs) = (Vec::new(), vec![dir]);
     while let Some(dir) = dirs.pop() {
         for path in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()) {
-            if path.is_dir() { dirs.push(path) } else { files.push(path.display().to_string()) }
+            if path.is_dir() {
+                dirs.push(path)
+            } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+                files.push(path.display().to_string())
+            }
         }
     }
+    files.sort();
     files
 }
 
@@ -131,13 +149,13 @@ fn dex(name: &str, min_api: &str, output: &Path) -> Result<()> {
     let classes = root().join("target").join(format!("{name}-classes"));
     let _ = std::fs::remove_dir_all(&classes);
     std::fs::create_dir_all(&classes)?;
-    let sources = files_under(root().join("android").join(name).join("src"));
+    let sources = files_under(root().join("android").join(name).join("src"), "java");
     let (lib, out) = (android_jar.display().to_string(), classes.display().to_string());
     let mut javac = vec!["--release", "11", "-cp", &lib, "-d", &out];
     javac.extend(sources.iter().map(String::as_str));
     run("javac", &javac, &[])?;
 
-    let class_files = files_under(classes.clone());
+    let class_files = files_under(classes.clone(), "class");
     let output = output.display().to_string();
     let mut d8_args = vec!["--release", "--min-api", min_api, "--lib", &lib, "--output", &output];
     d8_args.extend(class_files.iter().map(String::as_str));
@@ -344,11 +362,7 @@ fn gate_tests() -> Result<()> {
     println!("$ cargo {}", args.join(" "));
     let mut command = Command::new("cargo");
     command.args(args).current_dir(root()).stderr(std::process::Stdio::inherit());
-    for (key, _) in std::env::vars() {
-        if key.starts_with("CARGO_") && key != "CARGO_HOME" {
-            command.env_remove(key);
-        }
-    }
+    clean_cargo_env(&mut command);
     let out = command.output().context("could not start cargo")?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     print!("{stdout}");
@@ -375,10 +389,16 @@ fn release(args: &[String]) -> Result<()> {
     if !droidiord_update::LANES.contains(&lane.as_str()) {
         bail!("unknown lane {lane}; one of {:?}", droidiord_update::LANES);
     }
-    let commit = output("git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let time = output("git", &["show", "-s", "--format=%ct", "HEAD"]).unwrap_or_else(|| "0".into());
+    let commit = output("git", &["rev-parse", "HEAD"])
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("git rev-parse HEAD failed"))?;
+    let time = output("git", &["show", "-s", "--format=%ct", "HEAD"])
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("git commit timestamp lookup failed"))?;
     // The version is 0.0.N, N the commit's number, as the app's build.rs counts it.
-    let number = output("git", &["rev-list", "--count", "HEAD"]).unwrap_or_else(|| "0".into());
+    let number = output("git", &["rev-list", "--count", "HEAD"])
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("git rev-list --count HEAD failed"))?;
     let target = target_triple();
     run(
         "cargo",
@@ -392,6 +412,9 @@ fn release(args: &[String]) -> Result<()> {
     )?;
 
     let out_dir = root().join("target").join("release-out").join(&lane);
+    if out_dir.exists() {
+        std::fs::remove_dir_all(&out_dir)?;
+    }
     std::fs::create_dir_all(&out_dir)?;
     let exe_name = brand::exe_file();
     let exe = root().join("target").join("release").join(&exe_name);
@@ -401,7 +424,8 @@ fn release(args: &[String]) -> Result<()> {
         let file = std::fs::File::create(&zip_path)?;
         let mut zip = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        zip.start_file(exe_name.as_str(), options)?;
+        let exe_options = options.unix_permissions(0o755);
+        zip.start_file(exe_name.as_str(), exe_options)?;
         zip.write_all(&std::fs::read(&exe)?)?;
         for extra in ["README.md", "LICENSE"] {
             let path = root().join(extra);
@@ -413,7 +437,7 @@ fn release(args: &[String]) -> Result<()> {
         zip.finish()?;
     }
     let bytes = std::fs::read(&zip_path)?;
-    let time: i64 = time.parse().unwrap_or(0);
+    let time: i64 = time.parse().context("git commit timestamp is not an integer")?;
     let signature_name = format!("{zip_name}.minisig");
     // The release workflow builds without the key and signs in a step of its own (`release-sign`).
     match release_key()? {
@@ -442,7 +466,9 @@ fn release(args: &[String]) -> Result<()> {
             signature: signature_name,
         }],
     };
-    std::fs::write(out_dir.join(format!("{lane}.json")), serde_json::to_string_pretty(&manifest)?)?;
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    Manifest::parse(&manifest_json).context("generated manifest failed validation")?;
+    std::fs::write(out_dir.join(format!("{lane}.json")), manifest_json)?;
     println!("release ready in {}", out_dir.display());
     Ok(())
 }
@@ -471,12 +497,47 @@ fn sign_bytes(bytes: &[u8], key: &str, comment: &str) -> Result<String> {
     Ok(signature.to_string())
 }
 
+/// Resolve `path` (canonicalizing its deepest existing ancestor) for safe containment checks.
+fn resolve_path(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn is_inside_repo(dir: &Path) -> Result<bool> {
+    let resolved_dir = resolve_path(dir)?;
+    let resolved_root = resolve_path(&root())?;
+    if cfg!(windows) {
+        let d: Vec<String> =
+            resolved_dir.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        let r: Vec<String> =
+            resolved_root.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        Ok(d.starts_with(&r))
+    } else {
+        Ok(resolved_dir.starts_with(resolved_root))
+    }
+}
+
 /// New release key: secret into DIR (never the repo), public key into the app.
 fn release_keygen(args: &[String]) -> Result<()> {
     let dir = PathBuf::from(
         args.first().ok_or_else(|| anyhow!("usage: cargo xtask release-keygen <folder outside the repo>"))?,
     );
-    if dir.starts_with(root()) {
+    if is_inside_repo(&dir)? {
         bail!("keep the secret key outside the repository");
     }
     let secret_path = dir.join(format!("{}-release.key", brand::SLUG));
@@ -486,6 +547,11 @@ fn release_keygen(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     let pair = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)?;
     std::fs::write(&secret_path, pair.sk.to_box(Some(&format!("{} release key", brand::NAME)))?.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600))?;
+    }
     let public = pair.pk.to_base64();
     let keys_file = root().join("crates").join("droidiord-update").join("release-keys.pub");
     let mut keys = std::fs::read_to_string(&keys_file)?;
@@ -508,9 +574,15 @@ fn release_sign(args: &[String]) -> Result<()> {
     let file = PathBuf::from(
         args.first().ok_or_else(|| anyhow!("usage: cargo xtask release-sign FILE --lane L --commit C --time T"))?,
     );
-    let lane = flag(args, "--lane").ok_or_else(|| anyhow!("--lane is required"))?;
-    let commit = flag(args, "--commit").ok_or_else(|| anyhow!("--commit is required"))?;
-    let time: i64 = flag(args, "--time").ok_or_else(|| anyhow!("--time is required"))?.parse()?;
+    let lane = flag(args, "--lane").ok_or_else(|| anyhow!("--lane is required"))?.trim().to_string();
+    if !droidiord_update::LANES.contains(&lane.as_str()) {
+        bail!("unknown lane {lane}; one of {:?}", droidiord_update::LANES);
+    }
+    let commit = flag(args, "--commit").ok_or_else(|| anyhow!("--commit is required"))?.trim().to_string();
+    if commit.is_empty() {
+        bail!("--commit must not be empty");
+    }
+    let time: i64 = flag(args, "--time").ok_or_else(|| anyhow!("--time is required"))?.trim().parse()?;
     let key =
         release_key()?.ok_or_else(|| anyhow!("set {} to the secret key or its file", brand::env("RELEASE_KEY")))?;
     let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

@@ -61,7 +61,7 @@ pub fn classify<S: AsRef<str>>(lines: &[S]) -> Option<Diagnosis> {
             remedy: Remedy::TryH264,
         });
     }
-    if has("device unauthorized") || has("unauthorized") {
+    if has("device unauthorized") || has("adb: device unauthorized") {
         return Some(Diagnosis {
             title: "USB / wireless debugging not authorized",
             message: "Unlock the phone and tap \"Always allow from this computer\" on the debugging prompt.",

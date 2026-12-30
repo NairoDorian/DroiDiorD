@@ -189,6 +189,16 @@ impl DesktopShell {
         self.grid_items.retain(|i| i.id != id);
     }
 
+    pub fn rename_folder(&mut self, id: &str, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(item) = self.grid_items.iter_mut().find(|i| i.id == id && i.kind == GridKind::Folder) {
+            item.label = name.to_string();
+        }
+    }
+
     pub fn set_item_form_factor(&mut self, id: &str, form_factor: &str) {
         if let Some(item) = self.grid_items.iter_mut().find(|i| i.id == id) {
             item.form_factor = Some(form_factor.to_string());
@@ -311,6 +321,10 @@ mod tests {
         assert!(!shell.pin_to_desktop("com.android.settings", "Settings"));
         assert!(shell.pin_to_desktop("org.mozilla.firefox", "Firefox"));
         let folder = shell.create_folder("  ");
+        shell.rename_folder(&folder, "  Work Apps  ");
+        assert_eq!(shell.grid_items.iter().find(|i| i.id == folder).unwrap().label, "Work Apps");
+        shell.rename_folder(&folder, "   ");
+        assert_eq!(shell.grid_items.iter().find(|i| i.id == folder).unwrap().label, "Work Apps");
         let child =
             FolderChild { package_name: "org.mozilla.firefox".into(), label: "Firefox".into(), form_factor: None };
         assert!(shell.add_to_folder(&folder, child.clone()));

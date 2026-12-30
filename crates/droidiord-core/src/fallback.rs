@@ -77,6 +77,9 @@ fn set(value: &Option<String>) -> Option<&str> {
 pub fn next(config: &ScrcpyConfig, diagnosis: Option<&Diagnosis>, tried: &[Fallback]) -> Option<Fallback> {
     let audio = config.audio.enabled;
     let video = |config: &ScrcpyConfig| {
+        if !config.video.enabled {
+            return None;
+        }
         if set(&config.video.encoder).is_some() {
             Some(Fallback::DefaultEncoder)
         } else if set(&config.video.codec).is_some_and(|c| c != "h264") {

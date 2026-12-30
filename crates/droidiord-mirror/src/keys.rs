@@ -58,9 +58,39 @@ pub fn android_keycode(key: &str) -> Option<u32> {
     Some(code)
 }
 
+/// The Android keycode and implied shift state for a GPUI key name (handles
+/// shifted US punctuation produced by GPUI on Windows when Shift is held).
+pub fn android_keycode_shifted(key: &str) -> Option<(u32, bool)> {
+    let shifted = match key {
+        "!" => 8,   // 1
+        "@" => 9,   // 2
+        "#" => 10,  // 3
+        "$" => 11,  // 4
+        "%" => 12,  // 5
+        "^" => 13,  // 6
+        "&" => 14,  // 7
+        "*" => 15,  // 8
+        "(" => 16,  // 9
+        ")" => 7,   // 0
+        "_" => 69,  // -
+        "+" => 70,  // =
+        "{" => 71,  // [
+        "}" => 72,  // ]
+        "|" => 73,  // \
+        ":" => 74,  // ;
+        "\"" => 75, // '
+        "?" => 76,  // /
+        "<" => 55,  // ,
+        ">" => 56,  // .
+        "~" => 68,  // `
+        _ => return android_keycode(key).map(|code| (code, false)),
+    };
+    Some((shifted, true))
+}
+
 /// Whether a key press should be sent as text instead of a key event.
-pub fn sends_as_text(key: &str, ctrl: bool, alt: bool) -> bool {
-    !ctrl && !alt && (key.chars().count() == 1 || key == "space")
+pub fn sends_as_text(key: &str, ctrl: bool, alt: bool, platform: bool) -> bool {
+    !ctrl && !alt && !platform && (key.chars().count() == 1 || key == "space")
 }
 
 pub fn metastate(shift: bool, ctrl: bool, alt: bool, platform: bool) -> u32 {
@@ -93,12 +123,16 @@ mod tests {
         assert_eq!(android_keycode("f12"), Some(142));
         assert_eq!(android_keycode("f13"), None);
         assert_eq!(android_keycode("capslock"), None);
+        assert_eq!(android_keycode_shifted("+"), Some((70, true)));
+        assert_eq!(android_keycode_shifted("?"), Some((76, true)));
+        assert_eq!(android_keycode_shifted("a"), Some((29, false)));
     }
 
     #[test]
     fn text_only_without_shortcut_modifiers() {
-        assert!(sends_as_text("a", false, false));
-        assert!(!sends_as_text("a", true, false));
-        assert!(!sends_as_text("enter", false, false));
+        assert!(sends_as_text("a", false, false, false));
+        assert!(!sends_as_text("a", true, false, false));
+        assert!(!sends_as_text("a", false, false, true));
+        assert!(!sends_as_text("enter", false, false, false));
     }
 }

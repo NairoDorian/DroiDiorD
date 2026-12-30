@@ -27,16 +27,20 @@ fn sdk_roots() -> Vec<PathBuf> {
 /// The SDK's `emulator` program, if an SDK with the emulator package is on this PC.
 pub fn emulator_bin() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "emulator.exe" } else { "emulator" };
-    sdk_roots().into_iter().map(|root| root.join("emulator").join(exe)).find(|path| path.is_file())
+    sdk_roots()
+        .into_iter()
+        .map(|root| root.join("emulator").join(exe))
+        .find(|path| path.is_file())
+        .or_else(|| crate::scrcpy::resolve_binary("emulator", None))
+}
+
+fn is_valid_avd_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
 /// AVD names from `emulator -list-avds`, which can also print log lines (those hold spaces or `|`).
 fn parse_avds(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && line.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)))
-        .map(String::from)
-        .collect()
+    text.lines().map(str::trim).filter(|line| is_valid_avd_name(line)).map(String::from).collect()
 }
 
 /// Every AVD the SDK knows, running or not. Empty without an SDK.
@@ -57,8 +61,15 @@ pub async fn avd_name(serial: &str) -> Option<String> {
         return None;
     }
     let output = tokio_command(&adb::adb_bin()).args(["-s", serial, "emu", "avd", "name"]).output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&output.stdout);
-    text.lines().map(str::trim).next().filter(|name| !name.is_empty() && *name != "OK").map(String::from)
+    text.lines()
+        .map(str::trim)
+        .next()
+        .filter(|name| !name.is_empty() && *name != "OK" && !name.starts_with("KO:") && !name.starts_with("error:"))
+        .map(String::from)
 }
 
 /// The last line the emulator wrote, for an error message.
@@ -71,6 +82,9 @@ fn last_line(path: &Path) -> String {
 /// "device" once booted. It is tied to the app like a mirror, so closing the app stops it (a hard
 /// stop); [`shut_down`] stops it cleanly and saves its quick-boot state.
 pub async fn start(avd: &str) -> Result<()> {
+    if !is_valid_avd_name(avd) {
+        return Err(Error::Other(format!("Invalid AVD name: {avd:?}")));
+    }
     let bin = emulator_bin().ok_or_else(|| Error::other("No Android SDK emulator was found on this PC."))?;
     let log_path = crate::paths::logs_dir().join(format!("emulator-{avd}.log"));
     let log = std::fs::File::create(&log_path)?;

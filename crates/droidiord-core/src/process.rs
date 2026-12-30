@@ -62,13 +62,16 @@ fn app_job() -> Option<&'static Job> {
             let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
+            let set_ok = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
                 std::ptr::from_ref(&info).cast(),
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-            .ok()?;
+            );
+            if set_ok.is_err() {
+                let _ = windows::Win32::Foundation::CloseHandle(job);
+                return None;
+            }
             Some(Job(job.0))
         }
     })

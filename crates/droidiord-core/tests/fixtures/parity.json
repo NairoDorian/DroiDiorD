@@ -282,6 +282,19 @@
     "expected": []
   },
   {
+    "name": "camera enabled alone emits video-source=camera",
+    "config": { "camera": { "enabled": true } },
+    "expected": ["--video-source=camera"]
+  },
+  {
+    "name": "flex display suppresses window width and height",
+    "config": {
+      "window": { "width": 800, "height": 600 },
+      "app": { "flexDisplay": true }
+    },
+    "expected": ["--flex-display"]
+  },
+  {
     "name": "capture + connection + misc",
     "config": {
       "capture": {

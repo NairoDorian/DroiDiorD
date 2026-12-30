@@ -220,6 +220,11 @@ pub struct Source {
     pub repo: String,
 }
 
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://127.0.0.1") else { return false };
+    matches!(rest.as_bytes().first(), None | Some(b':' | b'/'))
+}
+
 impl Source {
     pub fn from_env(repo: &str) -> Self {
         Self { base: brand::env_var("UPDATE_URL"), repo: repo.to_string() }
@@ -248,16 +253,39 @@ impl Source {
 
     /// HTTPS only, unless a local test server was configured.
     pub fn allows(&self, url: &str) -> bool {
-        url.starts_with("https://") || (self.base.is_some() && url.starts_with("http://127.0.0.1"))
+        url.starts_with("https://") || (self.base.is_some() && is_loopback_http(url))
     }
 }
 
-pub(crate) fn http() -> Result<reqwest::Client> {
+pub(crate) fn http_for(source: &Source) -> Result<reqwest::Client> {
+    let allow_loopback = source.base.is_some();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        let ok = url.scheme() == "https"
+            || (allow_loopback && url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
+        if ok { attempt.follow() } else { attempt.error("refusing redirect to a non-HTTPS URL") }
+    });
     reqwest::Client::builder()
         .user_agent(brand::user_agent())
         .connect_timeout(std::time::Duration::from_secs(15))
+        .redirect(policy)
         .build()
         .map_err(|e| Error::Http(e.to_string()))
+}
+
+/// Read an HTTP response body up to `max_bytes`, failing closed if exceeded.
+pub(crate) async fn read_body_capped(mut response: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| Error::Http(e.to_string()))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::Manifest(format!("larger than {max_bytes} bytes")));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// Download and check `lane`'s manifest. A 404 is asked again after 2 s and
@@ -268,14 +296,22 @@ pub async fn fetch_manifest(source: &Source, lane: &str) -> Result<Manifest> {
     if !source.allows(&url) {
         return Err(Error::Http(format!("refusing a non-HTTPS URL: {url}")));
     }
-    let client = http()?;
+    let client = http_for(source)?;
     let mut delays = [2u64, 4].into_iter();
     loop {
-        let response = tokio::time::timeout(std::time::Duration::from_secs(60), client.get(&url).send())
-            .await
-            .map_err(|_| Error::Http("timed out".into()))?
-            .map_err(|e| Error::Http(e.to_string()))?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let fetched = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let response = client.get(&url).send().await.map_err(|e| Error::Http(e.to_string()))?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let response = response.error_for_status().map_err(|e| Error::Http(e.to_string()))?;
+            let bytes = read_body_capped(response, MAX_MANIFEST_BYTES).await?;
+            Ok::<_, Error>(Some(bytes))
+        })
+        .await
+        .map_err(|_| Error::Http("timed out".into()))??;
+
+        let Some(bytes) = fetched else {
             match delays.next() {
                 Some(seconds) => {
                     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
@@ -283,10 +319,13 @@ pub async fn fetch_manifest(source: &Source, lane: &str) -> Result<Manifest> {
                 }
                 None => return Err(Error::Http(format!("the {} lane has no release yet", lane_name(lane)))),
             }
+        };
+        let text = String::from_utf8(bytes).map_err(|e| Error::Manifest(e.to_string()))?;
+        let manifest = Manifest::parse(&text)?;
+        if manifest.lane != lane {
+            return Err(Error::Untrusted(format!("expected a manifest for the {lane} lane, got {}", manifest.lane)));
         }
-        let response = response.error_for_status().map_err(|e| Error::Http(e.to_string()))?;
-        let text = response.text().await.map_err(|e| Error::Http(e.to_string()))?;
-        return Manifest::parse(&text);
+        return Ok(manifest);
     }
 }
 
@@ -375,6 +414,9 @@ mod tests {
         let local = Source { base: Some("http://127.0.0.1:8765/".into()), repo: "me/app".into() };
         assert_eq!(local.manifest_url("dev"), "http://127.0.0.1:8765/dev.json");
         assert!(local.allows("http://127.0.0.1:8765/dev.json"));
+        assert!(local.allows("http://127.0.0.1/dev.json"));
+        assert!(!local.allows("http://127.0.0.1.attacker.com/dev.json"));
+        assert!(!local.allows("http://127.0.0.1@attacker.com/dev.json"));
         assert!(!source.allows("http://example.com/dev.json"));
     }
 }

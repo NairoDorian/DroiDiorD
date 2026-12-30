@@ -1,14 +1,15 @@
 //! Mirror tab: presets, the session card, every scrcpy option, the command preview.
 
-use super::widgets::{card, chip, heading, hint, picker, select};
+use super::widgets::{card, chip, hint, picker, section_heading, select, select_opt, select_with_icon, status_dot};
 use crate::app::{DroidApp, Modal};
 use crate::theme::{self, alpha};
 use droidiord_core::schema::{self, FieldKind, GroupDef};
 use droidiord_core::session;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClickEvent, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -32,16 +33,20 @@ impl DroidApp {
     fn render_preset_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = theme::palette(cx);
         let mut options = vec![("Custom (unsaved)".to_string(), String::new())];
-        options.extend(
-            self.presets.iter().map(|p| (format!("{}{}", if p.is_default { "★ " } else { "" }, p.name), p.id.clone())),
-        );
+        options.extend(self.presets.iter().map(|p| {
+            let dirty =
+                if self.preset_dirty && self.selected_preset.as_deref() == Some(p.id.as_str()) { " *" } else { "" };
+            (format!("{}{}{dirty}", if p.is_default { "★ " } else { "" }, p.name), p.id.clone())
+        }));
         let load = picker(cx, |app, id, window, cx| {
             if let Some(preset) = app.presets.iter().find(|p| p.id == id).cloned() {
                 app.load_config(preset.config, window, cx);
                 app.selected_preset = Some(preset.id);
+                app.preset_dirty = false;
                 app.info(window, cx, format!("Loaded preset: {}", preset.name));
             } else {
                 app.selected_preset = None;
+                app.preset_dirty = false;
             }
         });
 
@@ -85,63 +90,80 @@ impl DroidApp {
             .border_b_1()
             .border_color(p.border)
             .bg(p.surface)
-            .child(heading(&p, "Preset"))
+            .child(section_heading(&p, IconName::Star, "Preset"))
             .child(select("preset-select", options, self.selected_preset.as_deref().unwrap_or(""), load))
-            .when(!history.is_empty(), |el| el.child(select("history-select", history, "", recall)))
+            .when(!history.is_empty(), |el| {
+                el.child(select_with_icon(
+                    "history-select",
+                    IconName::Clock,
+                    history,
+                    "",
+                    "Recent sessions",
+                    false,
+                    recall,
+                ))
+            })
             .child(div().flex_1())
-            .child(Button::new("preset-save").small().label("Save as…").on_click(
+            .child(Button::new("preset-save").small().icon(IconName::Plus).label("Save as…").on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.open_modal(Modal::SavePreset, window, cx)),
             ))
             .when_some(selected_id.clone(), |el, id| {
-                el.child(Button::new("preset-default").small().ghost().label("Set default").on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| match this.store.set_default_preset(&id) {
-                        Ok(()) => {
-                            this.reload_presets();
-                            this.success(window, cx, "Default preset changed.");
-                        }
-                        Err(e) => this.error(window, cx, e.to_string()),
-                    },
-                )))
+                el.child(
+                    Button::new("preset-default").small().ghost().icon(IconName::Star).label("Set default").on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| match this.store.set_default_preset(&id) {
+                            Ok(()) => {
+                                this.reload_presets();
+                                this.success(window, cx, "Default preset changed.");
+                            }
+                            Err(e) => this.error(window, cx, e.to_string()),
+                        }),
+                    ),
+                )
             })
             .when_some(custom, |el, preset| {
                 let update_id = preset.id.clone();
                 let rename_id = preset.id.clone();
                 let delete_id = preset.id.clone();
                 let name = preset.name.clone();
-                el.child(Button::new("preset-update").small().label("Update").on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| match this.store.update_preset(&update_id, &this.config) {
-                        Ok(()) => {
-                            this.reload_presets();
-                            this.success(window, cx, "Preset updated.");
-                        }
-                        Err(e) => this.error(window, cx, e.to_string()),
-                    },
-                )))
-                .child(Button::new("preset-rename").small().ghost().label("Rename").on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| {
-                        this.open_modal(Modal::RenamePreset(rename_id.clone()), window, cx);
-                    },
-                )))
-                .child(Button::new("preset-delete").small().danger().label("Delete").on_click(
+                el.child(Button::new("preset-update").small().icon(IconName::Check).label("Update").on_click(
                     cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let id = delete_id.clone();
-                        this.confirm(
-                            window,
-                            cx,
-                            format!("Delete preset \"{name}\"?"),
-                            "This cannot be undone.".into(),
-                            "Delete",
-                            move |app, window, cx| match app.store.delete_preset(&id) {
-                                Ok(()) => {
-                                    app.selected_preset = None;
-                                    app.reload_presets();
-                                    app.info(window, cx, "Preset deleted.");
-                                }
-                                Err(e) => app.error(window, cx, e.to_string()),
-                            },
-                        );
+                        match this.store.update_preset(&update_id, &this.config) {
+                            Ok(()) => {
+                                this.preset_dirty = false;
+                                this.reload_presets();
+                                this.success(window, cx, "Preset updated.");
+                            }
+                            Err(e) => this.error(window, cx, e.to_string()),
+                        }
                     }),
                 ))
+                .child(Button::new("preset-rename").small().ghost().icon(IconName::Pencil).label("Rename").on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_modal(Modal::RenamePreset(rename_id.clone()), window, cx);
+                    }),
+                ))
+                .child(
+                    Button::new("preset-delete").small().danger().icon(IconName::Trash).label("Delete").on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            let id = delete_id.clone();
+                            this.confirm(
+                                window,
+                                cx,
+                                format!("Delete preset \"{name}\"?"),
+                                "This cannot be undone.".into(),
+                                "Delete",
+                                move |app, window, cx| match app.store.delete_preset(&id) {
+                                    Ok(()) => {
+                                        app.selected_preset = None;
+                                        app.reload_presets();
+                                        app.info(window, cx, "Preset deleted.");
+                                    }
+                                    Err(e) => app.error(window, cx, e.to_string()),
+                                },
+                            );
+                        }),
+                    ),
+                )
             })
     }
 
@@ -162,6 +184,19 @@ impl DroidApp {
         } else {
             "Waiting for a device"
         };
+        let override_count = serial
+            .as_ref()
+            .and_then(|s| self.profiles.get(s))
+            .and_then(|pr| pr.config_overrides.as_ref())
+            .map(|o| o.count())
+            .unwrap_or(0);
+        let dot_color = if running {
+            theme::emerald()
+        } else if ready {
+            theme::sky()
+        } else {
+            p.text_dim
+        };
         let explicit_record = self.config.capture.record_path.as_deref().is_some_and(|p| !p.is_empty());
 
         let start_serial = serial.clone();
@@ -172,16 +207,34 @@ impl DroidApp {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(v_flex().child(div().text_base().font_weight(FontWeight::BOLD).child(title)).child(
-                        div().text_xs().text_color(if running { theme::emerald() } else { p.text_dim }).child(status),
-                    ))
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(status_dot(dot_color, 8.0))
+                                    .child(div().text_base().font_weight(FontWeight::BOLD).child(title))
+                                    .when(override_count > 0, |el| {
+                                        el.child(chip(theme::amber(), format!("{override_count} device override(s)")))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if running { theme::emerald() } else { p.text_dim })
+                                    .child(status),
+                            ),
+                    )
                     .child(
                         Button::new("mirror-start")
                             .map(|b| {
                                 if running {
-                                    b.danger().label("Stop mirroring")
+                                    b.danger().icon(IconName::Square).label("Stop mirroring")
                                 } else {
-                                    b.primary().label("Start mirroring")
+                                    b.primary().icon(IconName::Play).label("Start mirroring")
                                 }
                             })
                             .disabled(!ready && !running)
@@ -203,6 +256,7 @@ impl DroidApp {
                     .child(
                         Button::new("mirror-in-app")
                             .small()
+                            .icon(IconName::AppWindow)
                             .label("Mirror in app window")
                             .tooltip(format!("Drawn by {} itself: no scrcpy.exe window", brand::NAME))
                             .disabled(!ready)
@@ -224,6 +278,7 @@ impl DroidApp {
                     .child(
                         Button::new("session-shot")
                             .small()
+                            .icon(IconName::Camera)
                             .label("Screenshot")
                             .loading(self.is_busy("screenshot"))
                             .disabled(!ready)
@@ -236,6 +291,7 @@ impl DroidApp {
                     .child(
                         Button::new("session-send")
                             .small()
+                            .icon(IconName::Upload)
                             .label("Install APK / push file…")
                             .disabled(!ready)
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -257,7 +313,14 @@ impl DroidApp {
 
         let toolbar = h_flex()
             .gap_2()
-            .child(div().flex_1().child(Input::new(&self.inputs.options_filter).small()))
+            .child(
+                div().flex_1().child(
+                    Input::new(&self.inputs.options_filter)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).xsmall())
+                        .cleanable(true),
+                ),
+            )
             .child(Switch::new("show-advanced").label("Advanced").checked(self.show_advanced).on_change(cx.listener(
                 |this, checked: &bool, _, cx| {
                     this.show_advanced = *checked;
@@ -265,19 +328,21 @@ impl DroidApp {
                     cx.notify();
                 },
             )))
-            .child(Button::new("options-reset").small().ghost().label("Reset").on_click(cx.listener(
-                |this, _: &ClickEvent, window, cx| {
+            .child(Button::new("options-reset").small().ghost().icon(IconName::RotateCcw).label("Reset").on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.load_config(Default::default(), window, cx);
                     this.selected_preset = None;
-                },
-            )))
+                    this.preset_dirty = false;
+                }),
+            ))
             .child(
                 Button::new("options-probe")
                     .small()
                     .ghost()
+                    .icon(IconName::RefreshCw)
                     .label("Re-probe device")
                     .loading(probing)
-                    .disabled(self.selected.is_none())
+                    .disabled(!self.selected_device().is_some_and(|d| d.is_online()))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         if let Some(serial) = this.selected.clone() {
                             this.probe_device(&serial, true, window, cx);
@@ -287,10 +352,29 @@ impl DroidApp {
             );
 
         let mut groups = v_flex().gap_3();
+        let mut shown_groups = 0usize;
         for group in schema::GROUPS {
             if let Some(element) = self.render_group(group, &filter, filtering, cx) {
+                shown_groups += 1;
                 groups = groups.child(element);
             }
+        }
+        if shown_groups == 0 {
+            let p = theme::palette(cx);
+            groups = groups.child(
+                card(&p).child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(hint(&p, format!("No options match \"{filter}\".")))
+                        .child(Button::new("options-clear-filter").xsmall().ghost().label("Clear filter").on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                let input = this.inputs.options_filter.clone();
+                                this.set_input(&input, "", window, cx);
+                            }),
+                        )),
+                ),
+            );
         }
         v_flex().gap_3().child(toolbar).child(groups)
     }
@@ -379,8 +463,14 @@ impl DroidApp {
                     };
                     app.set_option_value(path, json);
                 });
-                select(gpui_kit::ElementId::Name(format!("opt-{path}").into()), options, &current, pick)
-                    .into_any_element()
+                select_opt(
+                    gpui_kit::ElementId::Name(format!("opt-{path}").into()),
+                    options,
+                    &current,
+                    "Default",
+                    disabled,
+                    pick,
+                )
             }
             FieldKind::Number { .. } | FieldKind::Text | FieldKind::Color => {
                 match self.option_inputs.iter().find(|(p, _)| *p == path) {
@@ -412,7 +502,7 @@ impl DroidApp {
     fn render_command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = theme::palette(cx);
         let preview = match &self.selected {
-            Some(serial) => self.launch_config_for(serial),
+            Some(serial) => self.preview_config_for(serial),
             None => self.config.clone(),
         };
         let line = session::preview_command_line(&preview);
@@ -429,21 +519,21 @@ impl DroidApp {
             .border_t_1()
             .border_color(p.border)
             .bg(p.surface)
-            .child(heading(&p, "CLI"))
+            .child(section_heading(&p, IconName::Terminal, "CLI"))
             .child(div().flex_1().min_w_0().truncate().text_xs().font_family(mono).text_color(p.accent).child(line))
-            .child(Button::new("cli-copy").xsmall().label("Copy").on_click(cx.listener(
+            .child(Button::new("cli-copy").xsmall().icon(IconName::Copy).label("Copy").on_click(cx.listener(
                 move |this, _: &ClickEvent, window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_line.clone()));
                     this.success(window, cx, "Command copied.");
                 },
             )))
-            .child(Button::new("cli-bat").xsmall().ghost().label(".bat").on_click(cx.listener(
-                move |this, _: &ClickEvent, window, cx| {
+            .child(Button::new("cli-bat").xsmall().ghost().icon(IconName::FileCode).label(".bat").on_click(
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
                     let body = format!("@echo off\r\nREM Generated by {}\r\n{bat_line}\r\n", brand::NAME);
                     this.save_text_file(&format!("{}_session.bat", brand::SLUG), body, window, cx);
-                },
-            )))
-            .child(Button::new("cli-sh").xsmall().ghost().label(".sh").on_click(cx.listener(
+                }),
+            ))
+            .child(Button::new("cli-sh").xsmall().ghost().icon(IconName::FileCode).label(".sh").on_click(cx.listener(
                 move |this, _: &ClickEvent, window, cx| {
                     let body = format!("#!/usr/bin/env sh\n# Generated by {}\n{sh_line}\n", brand::NAME);
                     this.save_text_file(&format!("{}_session.sh", brand::SLUG), body, window, cx);
@@ -465,7 +555,13 @@ impl DroidApp {
         let chosen = cx.prompt_for_new_path(&directory, Some(suggested));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = chosen.await else { return };
-            let result = std::fs::write(&path, body);
+            let target = path.clone();
+            let result =
+                this.read_with(cx, |app, _| app.core.spawn_blocking(move || std::fs::write(&target, body))).ok();
+            let result = match result {
+                Some(handle) => handle.await.unwrap_or_else(|e| Err(std::io::Error::other(e.to_string()))),
+                None => return,
+            };
             let _ = this.update_in(cx, |app, window, cx| match result {
                 Ok(()) => app.success(window, cx, format!("Saved {}", path.display())),
                 Err(e) => app.error(window, cx, format!("Could not save {}: {e}", path.display())),

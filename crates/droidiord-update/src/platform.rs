@@ -68,10 +68,22 @@ pub fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
     imp::wait_for_exit(pid, timeout)
 }
 
-/// Start `program` so it keeps running after we exit. Returns its pid.
-pub fn spawn_detached(program: &Path, args: &[String]) -> io::Result<u32> {
+/// Start `program` so it keeps running after we exit, with optional working
+/// directory and extra environment variables. Returns its pid.
+pub fn spawn_detached_in_with_env(
+    program: &Path,
+    args: &[String],
+    current_dir: Option<&Path>,
+    env: &[(&str, &str)],
+) -> io::Result<u32> {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(dir) = current_dir {
+        command.current_dir(dir);
+    }
+    for (k, v) in env {
+        command.env(k, v);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -80,6 +92,11 @@ pub fn spawn_detached(program: &Path, args: &[String]) -> io::Result<u32> {
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     Ok(command.spawn()?.id())
+}
+
+/// Start `program` so it keeps running after we exit. Returns its pid.
+pub fn spawn_detached(program: &Path, args: &[String]) -> io::Result<u32> {
+    spawn_detached_in_with_env(program, args, None, &[])
 }
 
 /// The name of this platform's executable for `stem` (`droidiord.exe` on Windows).

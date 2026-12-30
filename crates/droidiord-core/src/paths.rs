@@ -62,8 +62,41 @@ pub fn logs_dir() -> PathBuf {
 /// A per-device cache folder inside [`data_dir`] (`<data>/<kind>/<serial>`); not created here.
 pub fn device_dir(kind: &str, serial: &str) -> PathBuf {
     // Wireless serials are `ip:port`; `:` is not allowed in Windows file names.
-    let safe: String =
+    // Also reject `.`, `..`, trailing dots, empty names, and Windows reserved device names.
+    let raw: String =
         serial.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+    let trimmed = raw.trim_matches(['.', ' ']);
+    let safe = if trimmed.is_empty() {
+        "device".to_string()
+    } else {
+        let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
+        let reserved = matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if reserved { format!("_{trimmed}") } else { trimmed.to_string() }
+    };
     data_dir().join(kind).join(safe)
 }
 

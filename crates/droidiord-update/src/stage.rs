@@ -22,6 +22,29 @@ pub fn staging_dir(updates: &Path, manifest: &Manifest) -> PathBuf {
     updates.join(&manifest.lane).join(manifest.short_commit())
 }
 
+const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn get_with_404_retry(client: &reqwest::Client, url: &str) -> Result<Option<reqwest::Response>> {
+    let mut delays = [2u64, 4].into_iter();
+    loop {
+        let response = tokio::time::timeout(REQUEST_TIMEOUT, client.get(url).send())
+            .await
+            .map_err(|_| Error::Http("timed out".into()))?
+            .map_err(|e| Error::Http(e.to_string()))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            match delays.next() {
+                Some(seconds) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                    continue;
+                }
+                None => return Ok(None),
+            }
+        }
+        return response.error_for_status().map(Some).map_err(|e| Error::Http(e.to_string()));
+    }
+}
+
 /// Download `asset` and its signature. `progress(done, total)` is called about
 /// every 256 KiB. Runs on a tokio runtime.
 pub async fn download(
@@ -30,21 +53,22 @@ pub async fn download(
     asset: &Asset,
     mut progress: impl FnMut(u64, u64) + Send,
 ) -> Result<(Vec<u8>, Option<String>)> {
-    let client = crate::http()?;
+    let client = crate::http_for(source)?;
     let url = source.url(&manifest.lane, &asset.file);
     if !source.allows(&url) {
         return Err(Error::Http(format!("refusing a non-HTTPS URL: {url}")));
     }
-    let mut response = client
-        .get(&url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| Error::Http(e.to_string()))?;
+    let mut response = get_with_404_retry(&client, &url)
+        .await?
+        .ok_or_else(|| Error::Http(format!("{} was not found on the server", asset.file)))?;
     let total = asset.size.max(1);
-    let mut bytes = Vec::with_capacity(asset.size.min(crate::MAX_ASSET_BYTES) as usize);
+    let mut bytes = Vec::with_capacity((asset.size as usize).min(1024 * 1024));
     let mut reported = 0u64;
-    while let Some(chunk) = response.chunk().await.map_err(|e| Error::Http(e.to_string()))? {
+    while let Some(chunk) = tokio::time::timeout(REQUEST_TIMEOUT, response.chunk())
+        .await
+        .map_err(|_| Error::Http("download timed out".into()))?
+        .map_err(|e| Error::Http(e.to_string()))?
+    {
         bytes.extend_from_slice(&chunk);
         if bytes.len() as u64 > crate::MAX_ASSET_BYTES || bytes.len() as u64 > asset.size {
             return Err(Error::Untrusted("the download is larger than the manifest says".into()));
@@ -57,9 +81,18 @@ pub async fn download(
     progress(bytes.len() as u64, total);
 
     let signature_url = source.url(&manifest.lane, &asset.signature);
-    let signature = match client.get(&signature_url).send().await {
-        Ok(response) if response.status().is_success() => response.text().await.ok(),
-        _ => None,
+    if !source.allows(&signature_url) {
+        return Err(Error::Http(format!("refusing a non-HTTPS URL: {signature_url}")));
+    }
+    let signature = match get_with_404_retry(&client, &signature_url).await? {
+        Some(response) => {
+            let sig_bytes =
+                tokio::time::timeout(REQUEST_TIMEOUT, crate::read_body_capped(response, MAX_SIGNATURE_BYTES))
+                    .await
+                    .map_err(|_| Error::Http("signature download timed out".into()))??;
+            Some(String::from_utf8(sig_bytes).map_err(|e| Error::Untrusted(format!("invalid signature text: {e}")))?)
+        }
+        None => None,
     };
     Ok((bytes, signature))
 }
@@ -70,11 +103,12 @@ pub fn stage(
     bytes: &[u8],
     signature: Option<&str>,
     manifest: &Manifest,
+    expected_lane: &str,
     target: &str,
     updates: &Path,
 ) -> Result<Staged> {
     let asset = manifest.asset_for(target).ok_or_else(|| Error::Manifest(format!("no build for {target}")))?;
-    verify::check_download(bytes, signature, asset, manifest, &verify::public_keys())?;
+    verify::check_download(bytes, signature, asset, manifest, expected_lane, &verify::public_keys())?;
 
     let dir = staging_dir(updates, manifest);
     let _ = std::fs::remove_dir_all(&dir);
@@ -90,8 +124,17 @@ pub fn find_staged(updates: &Path, lane: &str) -> Option<Staged> {
     let lane_dir = updates.join(lane);
     let mut newest: Option<Staged> = None;
     for entry in std::fs::read_dir(lane_dir).ok()?.flatten() {
-        let Ok(json) = std::fs::read_to_string(entry.path().join("staged.json")) else { continue };
-        let Ok(staged) = serde_json::from_str::<Staged>(&json) else { continue };
+        let dir = entry.path();
+        if !dir.join(brand::exe_file()).is_file() {
+            continue;
+        }
+        let Ok(json) = std::fs::read_to_string(dir.join("staged.json")) else { continue };
+        let Ok(mut staged) = serde_json::from_str::<Staged>(&json) else { continue };
+        // Always resolve against the entry's actual location (supports moved portable folders).
+        staged.dir = dir;
+        if staged.manifest.lane != lane {
+            continue;
+        }
         if newest.as_ref().is_none_or(|n| staged.manifest.time > n.manifest.time) {
             newest = Some(staged);
         }
@@ -102,6 +145,7 @@ pub fn find_staged(updates: &Path, lane: &str) -> Option<Staged> {
 /// Unpack a release zip. Refuses entries that leave the folder, symlinks,
 /// and archives that unpack to more than 1 GiB.
 pub fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
+    use std::io::Read;
     const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| Error::Archive(e.to_string()))?;
     let mut unpacked = 0u64;
@@ -113,11 +157,7 @@ pub fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
         let Some(relative) = file.enclosed_name() else {
             return Err(Error::Archive(format!("entry {i} leaves the folder")));
         };
-        unpacked += file.size();
-        if unpacked > MAX_UNPACKED {
-            return Err(Error::Archive("unpacks to more than 1 GiB".into()));
-        }
-        let out = dest.join(relative);
+        let out = dest.join(&relative);
         if file.is_dir() {
             std::fs::create_dir_all(&out)?;
             continue;
@@ -125,8 +165,26 @@ pub fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        #[cfg(unix)]
+        let unix_mode = file.unix_mode();
+        let remaining = MAX_UNPACKED.saturating_sub(unpacked);
         let mut target = std::fs::File::create(&out)?;
-        std::io::copy(&mut file, &mut target)?;
+        let written = std::io::copy(&mut (&mut file).take(remaining.saturating_add(1)), &mut target)?;
+        unpacked = unpacked.checked_add(written).ok_or_else(|| Error::Archive("unpacks to more than 1 GiB".into()))?;
+        if unpacked > MAX_UNPACKED {
+            let _ = std::fs::remove_file(&out);
+            return Err(Error::Archive("unpacks to more than 1 GiB".into()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let is_exe = relative == Path::new(&brand::exe_file()) || unix_mode.is_some_and(|m| m & 0o111 != 0);
+            if is_exe {
+                let mut perms = std::fs::metadata(&out)?.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&out, perms);
+            }
+        }
     }
     Ok(())
 }

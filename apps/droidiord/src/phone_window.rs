@@ -12,14 +12,16 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Point, Render,
-    RenderImage, ScrollEvent, Styled as _, StyledImage as _, Subscription, Task, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions, canvas, div, img, px, size,
+    App, AppContext as _, Bounds, ClickEvent, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
+    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels,
+    Point, Render, RenderImage, ScrollDelta, ScrollEvent, Styled as _, StyledImage as _, Subscription, Task,
+    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, img, px, size,
 };
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Key context of a phone screen; Tab and Shift+Tab are unbound there so they reach the phone
@@ -46,7 +48,15 @@ pub fn open(
     cx: &mut App,
     on_open: impl FnOnce(WindowHandle<PhoneWindow>, &mut gpui_kit::AsyncApp) + 'static,
 ) {
-    let bounds = Bounds::centered(None, size(px(client_size.0), px(client_size.1 + BAR_HEIGHT)), cx);
+    let (mut w, mut h) = (client_size.0.max(240.0), (client_size.1 + BAR_HEIGHT).max(200.0));
+    if let Some(display) = cx.primary_display() {
+        let max_w = (f32::from(display.bounds().size.width) * 0.9).max(320.0);
+        let max_h = (f32::from(display.bounds().size.height) * 0.88).max(240.0);
+        let fit = (max_w / w).min(max_h / h).min(1.0);
+        w *= fit;
+        h *= fit;
+    }
+    let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
@@ -102,6 +112,12 @@ pub struct PhoneWindow {
     status: String,
     /// The last position sent while the left button is held (a touch in progress).
     pressed: Option<Position>,
+    /// Shared flag read by window-level mouse listeners so idle panes skip `view.update`.
+    is_pressed: Rc<Cell<bool>>,
+    /// Android keycodes currently held down (released cleanly even if modifiers lift first).
+    pressed_keys: HashSet<u32>,
+    /// Cancellation flag passed into `session::start_cancellable`.
+    cancel_connect: Arc<AtomicBool>,
     /// `Some(screen size)` inside a desktop-mode pane, which sets it; `None` owns a whole window.
     embedded: Option<(f32, f32)>,
     /// False while nobody can see the screen (a minimized or covered pane): frames are not converted.
@@ -143,11 +159,21 @@ impl PhoneWindow {
                 view.on_area_changed(window, cx);
             }
         });
-        // Alt+Tab with the button held: end the touch so the phone does not see a stuck finger.
+        // Alt+Tab with buttons/keys held: end input so the phone does not see stuck fingers or keys.
         let activation = cx.observe_window_activation(window, |view, window, cx| {
-            if !window.is_window_active() {
-                view.end_touch();
+            if !window.is_window_active() && view.release_input() {
                 cx.notify();
+            }
+        });
+        let visibility = cx.observe_window_visibility(window, |view, visibility, _, _| {
+            if view.embedded.is_none() {
+                view.set_shown(visibility.is_visible());
+            }
+        });
+        let release = cx.on_release_in(window, |view, window, _| {
+            view.cancel_connect.store(true, Ordering::Release);
+            if let Some(old) = view.image.take() {
+                let _ = window.drop_image(old);
             }
         });
         let mut this = Self {
@@ -161,16 +187,23 @@ impl PhoneWindow {
             frame_size: (0, 0),
             status: "Connecting…".into(),
             pressed: None,
+            is_pressed: Rc::new(Cell::new(false)),
+            pressed_keys: HashSet::new(),
+            cancel_connect: Arc::new(AtomicBool::new(false)),
             embedded,
             shown: true,
             origin: Rc::new(Cell::new(Point::default())),
             focus,
             resize_task: None,
             session_task: None,
-            _subscriptions: vec![resized, activation],
+            _subscriptions: vec![resized, activation, visibility, release],
         };
         this.connect(window, cx);
         this
+    }
+
+    pub fn is_live(&self) -> bool {
+        !self.ended
     }
 
     /// Starts a new session after the previous one ended (the device came back).
@@ -186,7 +219,13 @@ impl PhoneWindow {
             let (w, h) = display.last_requested;
             self.options.new_display = Some(format!("{w}x{h}/{}", display.dpi));
         }
+        self.cancel_connect.store(true, Ordering::Release);
+        self.cancel_connect = Arc::new(AtomicBool::new(false));
         self.handle = None;
+        self.resize_task = None;
+        if let Some(old) = self.image.take() {
+            let _ = window.drop_image(old);
+        }
         self.frame_size = (0, 0);
         self.status = "Reconnecting…".into();
         self.set_title(window, None);
@@ -199,8 +238,10 @@ impl PhoneWindow {
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ended = false;
         let options = self.options.clone();
+        let cancel = self.cancel_connect.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let starting = self.core.spawn_blocking(move || droidiord_mirror::session::start(options, tx));
+        let starting =
+            self.core.spawn_blocking(move || droidiord_mirror::session::start_cancellable(options, tx, cancel));
         self.session_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = match starting.await {
                 Ok(result) => result,
@@ -265,6 +306,10 @@ impl PhoneWindow {
                     let _ = window.drop_image(old);
                 }
                 let first = self.frame_size == (0, 0);
+                if !first && self.frame_size != (w, h) {
+                    // End any active touch before frame dimensions change (old coordinates would be dropped).
+                    self.end_touch();
+                }
                 self.frame_size = (w, h);
                 self.status.clear();
                 if first {
@@ -279,7 +324,9 @@ impl PhoneWindow {
             }
             MirrorEvent::Ended(reason) => {
                 self.status = reason.unwrap_or_else(|| "Stopped".into());
-                self.pressed = None;
+                self.release_input();
+                self.handle = None;
+                self.resize_task = None;
                 self.ended = true;
                 self.set_title(window, Some("disconnected"));
                 cx.emit(PhoneEvent::Live(false));
@@ -316,10 +363,10 @@ impl PhoneWindow {
     /// The screen area: the pane's, or the window content minus the navigation bar.
     fn screen_size(&self, window: &Window) -> (f32, f32) {
         if let Some(area) = self.embedded {
-            return area;
+            return (area.0.max(1.0), area.1.max(1.0));
         }
         let viewport = window.viewport_size();
-        (f32::from(viewport.width), (f32::from(viewport.height) - BAR_HEIGHT).max(1.0))
+        (f32::from(viewport.width).max(1.0), (f32::from(viewport.height) - BAR_HEIGHT).max(1.0))
     }
 
     /// A desktop-mode pane changed size: the screen follows it (the display after a pause).
@@ -333,10 +380,19 @@ impl PhoneWindow {
         cx.notify();
     }
 
+    /// Re-evaluate the virtual display size (e.g. after moving to a monitor with a different DPI).
+    pub fn refresh_area(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_area_changed(window, cx);
+    }
+
     /// Debounced: after the user stops resizing, resize the virtual display to
-    /// the screen area (in device pixels), then reset the video (Qualcomm encoders
-    /// stall after a resize otherwise; Android-Dex #103).
+    /// the screen area (in device pixels). We do NOT send an immediate `ResetVideo`:
+    /// scrcpy-server debounces `ResizeDisplay` internally (300 ms), and the stall
+    /// watchdog monitors the resized session generation instead.
     fn on_area_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ended || self.handle.is_none() {
+            return;
+        }
         let Some(display) = &self.virtual_display else { return };
         // Before the first frame the server has no capture to resize (scrcpy-server
         // 5.0.1 throws and ends the session); the first frame calls this again.
@@ -348,18 +404,22 @@ impl PhoneWindow {
         let target = display_size(w * scale, h * scale);
         let from = display.last_requested;
         if target == from {
+            // Cancel any stale pending resize (e.g. A -> B -> A within RESIZE_SETTLE).
+            self.resize_task = None;
             return;
         }
         tracing::debug!(viewport = ?(w, h), scale, ?target, ?from, "resizing the virtual display");
         self.resize_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(RESIZE_SETTLE).await;
             let _ = this.update(cx, |view, cx| {
+                if view.ended {
+                    return;
+                }
                 let Some(handle) = &view.handle else { return };
                 if let Some(display) = &mut view.virtual_display {
                     display.last_requested = target;
                 }
                 handle.send(ControlMsg::ResizeDisplay { width: target.0, height: target.1 });
-                handle.send(ControlMsg::ResetVideo);
                 cx.emit(PhoneEvent::DisplayResized(target.0, target.1));
             });
         }));
@@ -374,6 +434,9 @@ impl PhoneWindow {
         }
         let (sw, sh) = self.screen_size(window);
         let scale = (sw / fw as f32).min(sh / fh as f32);
+        if scale <= 0.0 || !scale.is_finite() {
+            return None;
+        }
         let origin = self.origin.get();
         let ox = f32::from(origin.x) + (sw - fw as f32 * scale) / 2.0;
         let oy = f32::from(origin.y) + (sh - fh as f32 * scale) / 2.0;
@@ -412,12 +475,19 @@ impl PhoneWindow {
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         match event.button {
-            // Right click = Back, middle click = Home (scrcpy's defaults).
-            MouseButton::Right => self.key_tap(keycode::BACK),
+            // Right click = Back or wake screen if off; middle click = Home (scrcpy defaults).
+            MouseButton::Right => {
+                self.send(ControlMsg::BackOrScreenOn { action: action::DOWN });
+                self.send(ControlMsg::BackOrScreenOn { action: action::UP });
+            }
             MouseButton::Middle => self.key_tap(keycode::HOME),
             MouseButton::Left => {
+                if self.pressed.is_some() {
+                    self.end_touch();
+                }
                 if let Some(position) = self.device_position(event.position, window) {
                     self.pressed = Some(position);
+                    self.is_pressed.set(true);
                     self.touch(action::DOWN, position, button::PRIMARY, button::PRIMARY);
                 }
             }
@@ -439,6 +509,10 @@ impl PhoneWindow {
         if self.pressed.is_none() {
             return;
         }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_touch();
+            return;
+        }
         if let Some(position) = self.device_position(event.position, window) {
             self.pressed = Some(position);
             self.touch(action::MOVE, position, 0, button::PRIMARY);
@@ -446,28 +520,50 @@ impl PhoneWindow {
     }
 
     /// Lift the finger where it last was, if a touch is in progress.
-    fn end_touch(&mut self) {
-        if let Some(position) = self.pressed.take() {
-            self.touch(action::UP, position, button::PRIMARY, 0);
+    fn end_touch(&mut self) -> bool {
+        self.is_pressed.set(false);
+        let Some(mut position) = self.pressed.take() else { return false };
+        let (fw, fh) = self.frame_size;
+        if fw > 0 && fh > 0 {
+            position.width = fw as u16;
+            position.height = fh as u16;
+            position.x = position.x.clamp(0, fw as i32 - 1);
+            position.y = position.y.clamp(0, fh as i32 - 1);
         }
+        self.touch(action::UP, position, button::PRIMARY, 0);
+        true
+    }
+
+    /// Release any held touch or keys (on focus loss, hide, minimize, or disconnect).
+    pub fn release_input(&mut self) -> bool {
+        let mut changed = self.end_touch();
+        let keys: Vec<u32> = self.pressed_keys.drain().collect();
+        for code in keys {
+            changed = true;
+            self.send(ControlMsg::InjectKeycode { action: action::UP, keycode: code, repeat: 0, metastate: 0 });
+        }
+        changed
     }
 
     /// Window-level move/up listeners: a drag that leaves the video (over the
     /// bar, or outside the window; GPUI captures the mouse on press) still
-    /// moves and ends the touch. Div listeners only fire while hovered.
-    fn drag_listeners(cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// moves and ends the touch. Idle panes skip `view.update` completely.
+    fn drag_listeners(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
+        let pressed = self.is_pressed.clone();
         canvas(
             |_, _, _| (),
             move |_, (), window, _| {
                 let on_move = view.clone();
+                let move_pressed = pressed.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                    if phase.bubble() {
+                    if phase.bubble() && move_pressed.get() {
                         on_move.update(cx, |view, cx| view.on_mouse_move(event, window, cx));
                     }
                 });
+                let up_pressed = pressed.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase.bubble() {
+                    if phase.bubble() && up_pressed.get() {
                         view.update(cx, |view, cx| view.on_mouse_up(event, window, cx));
                     }
                 });
@@ -479,25 +575,49 @@ impl PhoneWindow {
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, _: &mut Context<Self>) {
         let Some(position) = self.device_position(event.position, window) else { return };
-        // One wheel notch is about one line; scrcpy expects notches.
-        let delta = event.delta.pixel_delta(px(20.0));
-        let (h, v) = (f32::from(delta.x) / 20.0, f32::from(delta.y) / 20.0);
+        // On Windows GPUI multiplies wheel lines by SPI_GETWHEELSCROLLLINES (default 3)
+        // and negates horizontal wheel for content scrolling; normalize to scrcpy notches.
+        let (h, v) = match event.delta {
+            ScrollDelta::Lines(lines) => {
+                let hx = if cfg!(windows) { -lines.x } else { lines.x };
+                ((hx / 3.0).clamp(-8.0, 8.0), (lines.y / 3.0).clamp(-8.0, 8.0))
+            }
+            ScrollDelta::Pixels(pixels) => {
+                let hx = if cfg!(windows) { -f32::from(pixels.x) } else { f32::from(pixels.x) };
+                ((hx / 40.0).clamp(-8.0, 8.0), (f32::from(pixels.y) / 40.0).clamp(-8.0, 8.0))
+            }
+        };
+        let buttons = if self.pressed.is_some() { button::PRIMARY } else { 0 };
         if h != 0.0 || v != 0.0 {
-            self.send(ControlMsg::InjectScroll { position, hscroll: h, vscroll: v, buttons: 0 });
+            self.send(ControlMsg::InjectScroll { position, hscroll: h, vscroll: v, buttons });
         }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let m = &stroke.modifiers;
-        if keys::sends_as_text(&stroke.key, m.control, m.alt) {
+        // PC -> Device clipboard paste on Ctrl+V (without Alt/Win).
+        if m.control
+            && !m.alt
+            && !m.platform
+            && stroke.key.eq_ignore_ascii_case("v")
+            && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()).filter(|t| !t.is_empty())
+        {
+            self.send(ControlMsg::SetClipboard { sequence: 0, paste: true, text });
+            cx.stop_propagation();
+            return;
+        }
+        let use_text = (event.prefer_character_input && stroke.key_char.is_some())
+            || keys::sends_as_text(&stroke.key, m.control, m.alt, m.platform);
+        if use_text {
             let text = stroke
                 .key_char
                 .clone()
                 .unwrap_or_else(|| if stroke.key == "space" { " ".into() } else { stroke.key.clone() });
             self.send(ControlMsg::InjectText(text));
-        } else if let Some(code) = keys::android_keycode(&stroke.key) {
-            let metastate = keys::metastate(m.shift, m.control, m.alt, m.platform);
+        } else if let Some((code, implied_shift)) = keys::android_keycode_shifted(&stroke.key) {
+            let metastate = keys::metastate(m.shift || implied_shift, m.control, m.alt, m.platform);
+            self.pressed_keys.insert(code);
             self.send(ControlMsg::InjectKeycode {
                 action: action::DOWN,
                 keycode: code,
@@ -510,15 +630,15 @@ impl PhoneWindow {
         cx.stop_propagation();
     }
 
-    fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let m = &stroke.modifiers;
-        if keys::sends_as_text(&stroke.key, m.control, m.alt) {
-            return;
-        }
-        if let Some(code) = keys::android_keycode(&stroke.key) {
-            let metastate = keys::metastate(m.shift, m.control, m.alt, m.platform);
+        if let Some((code, implied_shift)) = keys::android_keycode_shifted(&stroke.key)
+            && self.pressed_keys.remove(&code)
+        {
+            let metastate = keys::metastate(m.shift || implied_shift, m.control, m.alt, m.platform);
             self.send(ControlMsg::InjectKeycode { action: action::UP, keycode: code, repeat: 0, metastate });
+            cx.stop_propagation();
         }
     }
 
@@ -528,18 +648,117 @@ impl PhoneWindow {
         }
     }
 
+    pub fn reset_video(&self) {
+        self.send(ControlMsg::ResetVideo);
+    }
+
+    pub fn rotate_device(&self) {
+        self.send(ControlMsg::RotateDevice);
+    }
+
+    pub fn expand_notifications(&self) {
+        self.send(ControlMsg::ExpandNotificationPanel);
+    }
+
+    /// Saves the currently displayed frame as a PNG in `Pictures/<brand>/` off the UI thread.
+    /// Zero per-frame overhead: pixels are read from GPUI's `RenderImage` only on click.
+    pub fn save_screenshot_async(
+        &self,
+        label: &str,
+    ) -> Option<tokio::task::JoinHandle<std::result::Result<std::path::PathBuf, String>>> {
+        let image = self.image.as_ref()?;
+        let (w, h) = self.frame_size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let bytes = image.as_bytes(0)?;
+        if bytes.len() != (w * h * 4) as usize {
+            return None;
+        }
+        let mut rgba = bytes.to_vec();
+        let safe_label = droidiord_core::files::sanitize_local_filename(label);
+        let name = format!("window_{safe_label}_{}.png", chrono::Local::now().format("%Y%m%d_%H%M%S"));
+        let path = droidiord_core::files::free_path(&droidiord_core::paths::pictures_dir(), &name);
+        Some(self.core.spawn_blocking(move || {
+            for px_chunk in rgba.as_chunks_mut::<4>().0 {
+                px_chunk.swap(0, 2);
+            }
+            let buf = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "invalid frame buffer".to_string())?;
+            buf.save(&path).map_err(|e| e.to_string())?;
+            Ok(path)
+        }))
+    }
+
     fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let nav = |id: &'static str, label: &'static str, code: u32, cx: &mut Context<Self>| {
-            Button::new(id).ghost().small().label(label).on_click(cx.listener(move |view, _, _, _| view.key_tap(code)))
+        use gpui_kit::assets::IconName;
+        let nav = |id: &'static str, icon: IconName, tip: &'static str, code: u32, cx: &mut Context<Self>| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .tooltip(tip)
+                .on_click(cx.listener(move |view, _, _, _| view.key_tap(code)))
         };
+        let sep = || div().w(px(1.0)).h(px(16.0)).mx_1().bg(gpui_kit::Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.16 });
         h_flex()
             .h(px(BAR_HEIGHT))
             .w_full()
+            .px_3()
             .justify_center()
-            .gap_4()
-            .child(nav("back", "Back", keycode::BACK, cx))
-            .child(nav("home", "Home", keycode::HOME, cx))
-            .child(nav("recents", "Recents", keycode::APP_SWITCH, cx))
+            .gap_1()
+            .bg(gpui_kit::Hsla { h: 0.0, s: 0.0, l: 0.06, a: 1.0 })
+            .border_t_1()
+            .border_color(gpui_kit::Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.12 })
+            .child(nav("back", IconName::ArrowLeft, "Back", keycode::BACK, cx))
+            .child(nav("home", IconName::House, "Home", keycode::HOME, cx))
+            .child(nav("recents", IconName::SquareStack, "Recent apps", keycode::APP_SWITCH, cx))
+            .child(sep())
+            .child(nav("vol-down", IconName::Volume1, "Volume down", keycode::VOLUME_DOWN, cx))
+            .child(nav("vol-up", IconName::Volume2, "Volume up", keycode::VOLUME_UP, cx))
+            .child(nav("power", IconName::Power, "Power", keycode::POWER, cx))
+            .child(sep())
+            .child(
+                Button::new("win-screenshot")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Camera)
+                    .tooltip("Save screenshot")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        let title = view.title.clone();
+                        if let Some(job) = view.save_screenshot_async(&title) {
+                            cx.spawn(async move |_, _| match job.await {
+                                Ok(Ok(path)) => tracing::info!("saved window screenshot: {}", path.display()),
+                                Ok(Err(e)) => tracing::warn!("window screenshot failed: {e}"),
+                                Err(e) => tracing::warn!("window screenshot task failed: {e}"),
+                            })
+                            .detach();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("win-rotate")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RotateCw)
+                    .tooltip("Rotate device")
+                    .on_click(cx.listener(|view, _, _, _| view.rotate_device())),
+            )
+            .child(
+                Button::new("win-notifications")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Bell)
+                    .tooltip("Expand notifications")
+                    .on_click(cx.listener(|view, _, _, _| view.expand_notifications())),
+            )
+            .child(
+                Button::new("reset-video")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Reset video stream")
+                    .on_click(cx.listener(|view, _, _, _| view.reset_video())),
+            )
     }
 }
 
@@ -567,6 +786,7 @@ impl Render for PhoneWindow {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_scroll(cx.listener(Self::on_scroll));
+        let show_overlay = self.ended || !self.status.is_empty();
         let screen = match &self.image {
             Some(image) => {
                 // Fit by hand: `img().size_full()` drew the frame at its natural size here.
@@ -577,10 +797,38 @@ impl Render for PhoneWindow {
                     .items_center()
                     .justify_center()
                     .child(img(image.clone()).w(px(fw * fit)).h(px(fh * fit)).flex_none().object_fit(ObjectFit::Fill))
+                    .when(show_overlay, |el| {
+                        el.child(
+                            v_flex()
+                                .absolute()
+                                .inset_0()
+                                .gap_3()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui_kit::Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.65 })
+                                .text_color(gpui_kit::white())
+                                .child(div().px_4().child(self.status.clone()))
+                                .when(self.ended, |el| {
+                                    el.child(
+                                        Button::new("phone-reconnect").small().primary().label("Reconnect").on_click(
+                                            cx.listener(|view, _: &ClickEvent, window, cx| {
+                                                view.reconnect(window, cx);
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                    })
             }
-            None => {
-                screen.flex().items_center().justify_center().text_color(gpui_kit::white()).child(self.status.clone())
-            }
+            None => screen.flex().items_center().justify_center().text_color(gpui_kit::white()).child(
+                v_flex().gap_3().items_center().child(div().px_4().child(self.status.clone())).when(self.ended, |el| {
+                    el.child(Button::new("phone-reconnect").small().primary().label("Reconnect").on_click(cx.listener(
+                        |view, _: &ClickEvent, window, cx| {
+                            view.reconnect(window, cx);
+                        },
+                    )))
+                }),
+            ),
         };
         let (width, height) = match self.embedded {
             Some((w, h)) => (px(w), px(h)),
@@ -596,7 +844,7 @@ impl Render for PhoneWindow {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
-            .child(Self::drag_listeners(cx))
+            .child(self.drag_listeners(cx))
             .child(screen)
             .when(self.embedded.is_none(), |el| el.child(self.render_bar(cx)))
     }
@@ -617,12 +865,19 @@ fn display_size(w: f32, h: f32) -> (u16, u16) {
 }
 
 impl crate::app::DroidApp {
-    /// Mirrors the selected device's main screen in an app window.
+    /// Mirrors the selected device's main screen in an app window (or activates an existing one).
     pub fn open_screen_in_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(serial) = self.selected.clone() else {
             self.warn(window, cx, "Connect and select a device first.");
             return;
         };
+        if let Some(existing) = self.app_windows.iter().find(|w| w.serial == serial && w.package.is_none()) {
+            let _ = existing.handle.update(cx, |view, window, cx| {
+                view.reconnect(window, cx);
+                window.activate_window();
+            });
+            return;
+        }
         let title = format!("{} — {}", self.device_label(&serial), brand::NAME);
         let options = MirrorOptions { serial: serial.clone(), max_size: 1920, stay_awake: true, ..Default::default() };
         let label = self.device_label(&serial);
@@ -723,14 +978,8 @@ impl crate::app::DroidApp {
             app.app_windows.retain(|w| w.handle != handle);
             cx.notify();
         });
-        self.app_windows.push(AppWindow {
-            handle,
-            serial,
-            package,
-            label,
-            live: true,
-            _subscriptions: [events, closed],
-        });
+        let live = view.read(cx).is_live();
+        self.app_windows.push(AppWindow { handle, serial, package, label, live, _subscriptions: [events, closed] });
         cx.notify();
     }
 

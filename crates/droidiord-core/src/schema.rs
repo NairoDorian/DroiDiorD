@@ -517,6 +517,9 @@ pub fn parse_input(field: &FieldDef, text: &str) -> Option<Value> {
         FieldKind::Switch => text.parse::<bool>().ok().map(Value::Bool),
         FieldKind::Number { float, min, max } => {
             let n: f64 = text.parse().ok()?;
+            if !n.is_finite() {
+                return None;
+            }
             let n = min.map_or(n, |m| n.max(m));
             let n = max.map_or(n, |m| n.min(m));
             if float { serde_json::Number::from_f64(n).map(Value::Number) } else { Some(Value::from(n.round() as i64)) }

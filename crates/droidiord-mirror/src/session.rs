@@ -100,8 +100,10 @@ pub struct MirrorHandle {
     control: mpsc::Sender<ControlMsg>,
     latest: Arc<Mutex<Option<Frame>>>,
     frame_pending: Arc<AtomicBool>,
-    /// Frames decoded so far (the stall watchdog reads it).
-    frames: Arc<AtomicU64>,
+    /// Incremented on every `VideoUnit::Session` (0 until announced).
+    session_gen: Arc<AtomicU64>,
+    /// Frames decoded in the current `session_gen` (the stall watchdog reads it).
+    session_frames: Arc<AtomicU64>,
     /// Nobody shows the picture: frames are decoded but not converted or published.
     hidden: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
@@ -123,10 +125,10 @@ impl MirrorHandle {
     }
 
     /// Hidden (a minimized or covered pane), the session keeps decoding to stay in step with
-    /// the stream but skips the per-frame conversion. Shown again, it asks for a key frame so a
-    /// current picture arrives even when the screen does not change.
+    /// the stream but skips the per-frame conversion. Shown again (after a stream has been
+    /// announced), it asks for a key frame so a current picture arrives even on a static screen.
     pub fn set_hidden(&self, hidden: bool) {
-        if self.hidden.swap(hidden, Ordering::AcqRel) && !hidden {
+        if self.hidden.swap(hidden, Ordering::AcqRel) && !hidden && self.session_gen.load(Ordering::Acquire) > 0 {
             self.send(ControlMsg::ResetVideo);
         }
     }
@@ -176,7 +178,7 @@ fn run_adb(serial: &str, args: &[&str]) -> Result<String, String> {
 }
 
 /// The scrcpy-server file shipped next to scrcpy, and its version (the server
-/// refuses a client whose version differs).
+/// refuses a client whose version differs, and this engine speaks scrcpy 4.0+/5.x).
 pub fn server_file() -> Result<(std::path::PathBuf, String), String> {
     let scrcpy = droidiord_core::scrcpy::resolve_binary("scrcpy", None).ok_or("scrcpy is not installed")?;
     let server = scrcpy.with_file_name("scrcpy-server");
@@ -187,6 +189,9 @@ pub fn server_file() -> Result<(std::path::PathBuf, String), String> {
         .arg("--version")
         .output()
         .map_err(|e| format!("scrcpy --version: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("scrcpy --version failed: {}", droidiord_core::adb::combined_output(&output)));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let version = text
         .lines()
@@ -194,12 +199,43 @@ pub fn server_file() -> Result<(std::path::PathBuf, String), String> {
         .and_then(|line| line.split_whitespace().nth(1))
         .ok_or("could not read the scrcpy version")?
         .to_string();
-    Ok((server, version))
+    match droidiord_core::system::parse_version(&version) {
+        Some(v) if v >= (4, 0, 0) => Ok((server, version)),
+        _ => Err(format!("in-app mirroring requires scrcpy 4.0 or newer (found {version})")),
+    }
+}
+
+struct ChildGuard {
+    server: Arc<Mutex<Option<Child>>>,
+    armed: bool,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(mut child) = self.server.lock().ok().and_then(|mut c| c.take())
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 /// Starts a session. Blocking (adb calls and connection retries take up to a
 /// few seconds): call it from a background thread.
 pub fn start(options: MirrorOptions, events: UnboundedSender<MirrorEvent>) -> Result<MirrorHandle, String> {
+    start_cancellable(options, events, Arc::new(AtomicBool::new(false)))
+}
+
+/// Like [`start`], but stops promptly if `cancel` flips to `true`.
+pub fn start_cancellable(
+    options: MirrorOptions,
+    events: UnboundedSender<MirrorEvent>,
+    cancel: Arc<AtomicBool>,
+) -> Result<MirrorHandle, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
     let serial = options.serial.clone();
     let (server_path, version) = server_file()?;
     let scid = rand_scid();
@@ -209,6 +245,11 @@ pub fn start(options: MirrorOptions, events: UnboundedSender<MirrorEvent>) -> Re
     let remove_jar = |serial: &str| {
         let _ = run_adb(serial, &["shell", "rm", "-f", &jar]);
     };
+
+    if cancel.load(Ordering::Acquire) {
+        remove_jar(&serial);
+        return Err("cancelled".into());
+    }
 
     let socket_name = format!("localabstract:scrcpy_{scid:08x}");
     let port: u16 = match run_adb(&serial, &["forward", "tcp:0", &socket_name])
@@ -259,45 +300,56 @@ pub fn start(options: MirrorOptions, events: UnboundedSender<MirrorEvent>) -> Re
         });
     }
     let server = Arc::new(Mutex::new(Some(child)));
+    let mut child_guard = ChildGuard { server: server.clone(), armed: true };
 
-    let connected = connect(port).and_then(|mut video| {
+    let connected = connect(port, &server, &cancel).and_then(|video| {
         let control = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("control socket: {e}"))?;
         // Input must not wait for Nagle's algorithm (upstream sets it on control only).
         let _ = control.set_nodelay(true);
-        let mut name = [0u8; DEVICE_NAME_LEN];
-        video.read_exact(&mut name).map_err(|e| format!("device name: {e}"))?;
-        Ok((video, control, name))
+        Ok((video, control))
     });
     remove_forward(&serial);
-    let (video, control, name) = match connected {
+    let (mut video, control) = match connected {
         Ok(sockets) => sockets,
         Err(e) => {
-            if let Some(mut child) = server.lock().ok().and_then(|mut c| c.take()) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
             remove_jar(&serial);
             return Err(e);
         }
     };
+    let _ = video.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut name = [0u8; DEVICE_NAME_LEN];
+    if let Err(e) = video.read_exact(&mut name) {
+        remove_jar(&serial);
+        return Err(format!("device name: {e}"));
+    }
+    let _ = video.set_read_timeout(None);
+
     let device_name = String::from_utf8_lossy(&name).trim_end_matches('\0').to_string();
     let _ = events.send(MirrorEvent::Connected { device_name });
 
     let (control_tx, control_rx) = mpsc::channel::<ControlMsg>();
+    let video_shutdown = video.try_clone().map_err(|e| e.to_string())?;
+    let control_shutdown = control.try_clone().map_err(|e| e.to_string())?;
+    let mut writer = control.try_clone().map_err(|e| e.to_string())?;
+
     let handle = MirrorHandle {
         control: control_tx,
         latest: Arc::default(),
         frame_pending: Arc::default(),
-        frames: Arc::default(),
+        session_gen: Arc::default(),
+        session_frames: Arc::default(),
         hidden: Arc::default(),
         stopping: Arc::default(),
-        sockets: vec![video.try_clone().map_err(|e| e.to_string())?, control.try_clone().map_err(|e| e.to_string())?],
+        sockets: vec![
+            video_shutdown.try_clone().map_err(|e| e.to_string())?,
+            control_shutdown.try_clone().map_err(|e| e.to_string())?,
+        ],
         server,
         size: Arc::default(),
     };
+    child_guard.armed = false;
 
     // Control writer.
-    let mut writer = control.try_clone().map_err(|e| e.to_string())?;
     std::thread::spawn(move || {
         for msg in control_rx {
             if writer.write_all(&msg.serialize()).is_err() {
@@ -305,21 +357,29 @@ pub fn start(options: MirrorOptions, events: UnboundedSender<MirrorEvent>) -> Re
             }
         }
     });
-    // Device messages (clipboard).
+    // Device messages (clipboard). Closing this socket unexpectedly also wakes video_loop.
     let mut reader = BufReader::new(control);
     let clip_events = events.clone();
+    let reader_stopping = handle.stopping.clone();
+    let reader_video = video_shutdown.try_clone().ok();
     std::thread::spawn(move || {
         while let Ok(msg) = DeviceMsg::read_from(&mut reader) {
             if let DeviceMsg::Clipboard(text) = msg {
                 let _ = clip_events.send(MirrorEvent::Clipboard(text));
             }
         }
+        if !reader_stopping.swap(true, Ordering::AcqRel)
+            && let Some(sock) = reader_video
+        {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
     });
     // Video: demux, decode, publish the newest frame.
     let sink = Sink {
         latest: handle.latest.clone(),
         pending: handle.frame_pending.clone(),
-        frames: handle.frames.clone(),
+        session_gen: handle.session_gen.clone(),
+        session_frames: handle.session_frames.clone(),
         hidden: handle.hidden.clone(),
         size: handle.size.clone(),
     };
@@ -331,7 +391,10 @@ pub fn start(options: MirrorOptions, events: UnboundedSender<MirrorEvent>) -> Re
         .name(format!("mirror-video-{serial}"))
         .spawn(move || {
             let result = video_loop(BufReader::with_capacity(1 << 20, video), &sink, &control, start_app, &events);
-            let reason = if stopping.load(Ordering::Acquire) {
+            let was_stopping = stopping.swap(true, Ordering::AcqRel);
+            let _ = video_shutdown.shutdown(Shutdown::Both);
+            let _ = control_shutdown.shutdown(Shutdown::Both);
+            let reason = if was_stopping {
                 None
             } else {
                 Some(result.err().unwrap_or_else(|| "the device closed the stream".into()))
@@ -345,10 +408,19 @@ pub fn start(options: MirrorOptions, events: UnboundedSender<MirrorEvent>) -> Re
 
 /// `connect_and_read_byte` with upstream's retry policy (100 x 100 ms): adb
 /// accepts the TCP connection before the server listens, so only the dummy
-/// byte proves the server is there.
-fn connect(port: u16) -> Result<TcpStream, String> {
+/// byte proves the server is there. Stops promptly if the server exits or `cancel` is set.
+fn connect(port: u16, server: &Arc<Mutex<Option<Child>>>, cancel: &AtomicBool) -> Result<TcpStream, String> {
     let mut last = String::new();
     for _ in 0..100 {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        if let Ok(mut guard) = server.lock()
+            && let Some(child) = guard.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            return Err(format!("scrcpy-server exited early ({status})"));
+        }
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(mut socket) => {
                 let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
@@ -373,6 +445,7 @@ fn video_loop(
     mut start_app: Option<String>,
     events: &UnboundedSender<MirrorEvent>,
 ) -> Result<(), String> {
+    let _com = crate::decode::init_com_thread();
     let codec = proto::read_u32(&mut video).map_err(|e| format!("codec: {e}"))?;
     match codec {
         proto::codec::H264 => {}
@@ -394,6 +467,8 @@ fn video_loop(
                 if let Ok(mut s) = sink.size.lock() {
                     *s = session;
                 }
+                sink.session_frames.store(0, Ordering::Release);
+                sink.session_gen.fetch_add(1, Ordering::AcqRel);
                 // Only now does a `new_display` exist; sent earlier the server answers
                 // "No known display id to start app" (seen on Android 15).
                 if let Some(app) = start_app.take() {
@@ -404,10 +479,12 @@ fn video_loop(
                 let Some(unit) = feed.packet(config, key_frame, data) else { continue };
                 let Some(active) = decoder.as_mut() else { continue };
                 match active.decode(&unit, !sink.hidden.load(Ordering::Acquire)) {
-                    Ok(frame) => {
-                        resets = 0;
-                        if let Some(frame) = frame {
-                            sink.frames.fetch_add(1, Ordering::AcqRel);
+                    Ok(decoded) => {
+                        if decoded.decoded > 0 {
+                            resets = 0;
+                            sink.session_frames.fetch_add(u64::from(decoded.decoded), Ordering::AcqRel);
+                        }
+                        if let Some(frame) = decoded.frame {
                             if let Ok(mut slot) = sink.latest.lock() {
                                 *slot = Some(frame);
                             }
@@ -438,14 +515,14 @@ fn video_loop(
 struct Sink {
     latest: Arc<Mutex<Option<Frame>>>,
     pending: Arc<AtomicBool>,
-    frames: Arc<AtomicU64>,
+    session_gen: Arc<AtomicU64>,
+    session_frames: Arc<AtomicU64>,
     hidden: Arc<AtomicBool>,
     size: Arc<Mutex<(u32, u32)>>,
 }
 
-/// Until the first frame: once the server announced a stream (a size is
-/// known), send `ResetVideo` every [`STALL_TIMEOUT`] without a frame. Never
-/// before the announcement: the server has no capture to reset yet.
+/// Monitors every announced stream (`session_gen`, including resizes): if no frame decodes
+/// within [`STALL_TIMEOUT`], send `ResetVideo` (up to [`MAX_STALL_RESETS`] times per generation).
 fn spawn_stall_watchdog(
     sink: Sink,
     stopping: Arc<AtomicBool>,
@@ -453,15 +530,23 @@ fn spawn_stall_watchdog(
     events: UnboundedSender<MirrorEvent>,
 ) {
     std::thread::spawn(move || {
-        let mut resets = 0;
+        let mut last_gen = 0u64;
+        let mut resets = 0u32;
         let mut announced_for = Duration::ZERO;
         let tick = Duration::from_millis(250);
-        while resets < MAX_STALL_RESETS && !stopping.load(Ordering::Acquire) {
+        while !stopping.load(Ordering::Acquire) {
             std::thread::sleep(tick);
-            if sink.frames.load(Ordering::Acquire) > 0 {
-                return;
+            let current_gen = sink.session_gen.load(Ordering::Acquire);
+            if current_gen == 0 {
+                continue;
             }
-            if sink.size.lock().map(|s| *s == (0, 0)).unwrap_or(true) {
+            if current_gen != last_gen {
+                last_gen = current_gen;
+                resets = 0;
+                announced_for = Duration::ZERO;
+            }
+            if sink.session_frames.load(Ordering::Acquire) > 0 || resets >= MAX_STALL_RESETS {
+                announced_for = Duration::ZERO;
                 continue;
             }
             announced_for += tick;

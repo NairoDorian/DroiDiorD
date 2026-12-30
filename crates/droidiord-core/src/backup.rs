@@ -60,6 +60,13 @@ pub fn file_name() -> String {
 /// Parse a backup file. Presets are required; everything else is optional.
 pub fn parse(json: &str) -> Result<Backup> {
     let value: serde_json::Value = serde_json::from_str(json)?;
+    if let Some(version) = value.get("version").and_then(serde_json::Value::as_str)
+        && !readable_version(version)
+    {
+        return Err(Error::Other(format!(
+            "This backup has format {version}, made by a newer version; this build reads up to {FORMAT_VERSION}."
+        )));
+    }
     if !value.get("presets").is_some_and(serde_json::Value::is_array) {
         return Err(Error::other("Invalid backup: the presets list is missing."));
     }
@@ -83,24 +90,41 @@ fn readable_version(version: &str) -> bool {
 }
 
 /// Write a backup into the store. A preset whose name exists is updated in
-/// place; others are added with their own id, so a profile's default preset
-/// keeps pointing at it.
+/// place (remapping profile default references to the existing id); others are
+/// added with their own id.
 pub fn restore(store: &Store, backup: &Backup) -> Result<RestoreReport> {
     let mut report = RestoreReport::default();
     let existing = store.presets()?;
+    let mut id_remap = std::collections::HashMap::<String, String>::new();
     for preset in &backup.presets {
         if preset.name.trim().is_empty() {
             continue;
         }
         match existing.iter().find(|p| p.name == preset.name) {
-            Some(found) if !found.is_builtin() => store.update_preset(&found.id, &preset.config)?,
-            Some(_) => continue,
+            Some(found) if !found.is_builtin() => {
+                store.update_preset(&found.id, &preset.config)?;
+                if preset.id != found.id {
+                    id_remap.insert(preset.id.clone(), found.id.clone());
+                }
+            }
+            Some(found) => {
+                if preset.id != found.id {
+                    id_remap.insert(preset.id.clone(), found.id.clone());
+                }
+                continue;
+            }
             None => store.insert_preset(preset)?,
         }
         report.presets += 1;
     }
     for profile in &backup.profiles {
-        store.upsert_profile(profile)?;
+        let mut profile = profile.clone();
+        if let Some(ref id) = profile.default_preset_id
+            && let Some(mapped) = id_remap.get(id)
+        {
+            profile.default_preset_id = Some(mapped.clone());
+        }
+        store.upsert_profile(&profile)?;
         report.profiles += 1;
     }
     if let Some(shell) = &backup.dex_shell {
@@ -147,5 +171,21 @@ mod tests {
         let report = restore(&other, &backup).unwrap();
         assert_eq!(report.presets, 5);
         assert!(other.presets().unwrap().iter().any(|p| p.name == "Mine" && p.config.video.max_fps == Some(30)));
+    }
+
+    #[test]
+    fn rejects_future_version_before_strict_parse_and_remaps_profile_preset() {
+        let err = parse(r#"{"version":"99.0.0","presets":"not-an-array"}"#).unwrap_err().to_string();
+        assert!(err.contains("99.0.0") || err.contains("newer"), "{err}");
+
+        let store = Store::open_in_memory().unwrap();
+        let existing = store.save_preset_as("Work", &ScrcpyConfig::default()).unwrap();
+        let json = r#"{"version":"0.3.0","timestamp":"2026-10-12T20:00:00Z",
+            "presets":[{"id":"old-id","name":"Work","config":{},"tags":[],"isDefault":false}],
+            "profiles":[{"serial":"S1","alias":"Phone","defaultPresetId":"old-id","autoLaunch":false,"lastSeen":1}]}"#;
+        let backup = parse(json).unwrap();
+        restore(&store, &backup).unwrap();
+        let loaded = store.profiles().unwrap().remove("S1").unwrap();
+        assert_eq!(loaded.default_preset_id.as_deref(), Some(existing.id.as_str()));
     }
 }

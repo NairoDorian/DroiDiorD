@@ -145,6 +145,7 @@ pub const THEMES: [ThemeDef; 10] = [
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub accent: Hsla,
+    pub accent2: Hsla,
     pub bg: Hsla,
     pub surface: Hsla,
     pub surface2: Hsla,
@@ -196,6 +197,7 @@ pub fn current_id(cx: &App) -> &'static str {
 fn palette_of(t: &ThemeDef) -> Palette {
     Palette {
         accent: hex(t.accent),
+        accent2: hex(t.accent2),
         bg: hex(t.bg),
         surface: hex(t.surface),
         surface2: hex(t.surface2),
@@ -212,8 +214,8 @@ pub fn apply(id: &str, cx: &mut App) {
     cx.set_global(ActivePalette(p, def.id));
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
-        theme.radius = px(6.0);
-        theme.radius_lg = px(10.0);
+        theme.radius = px(8.0);
+        theme.radius_lg = px(12.0);
         let c = &mut theme.colors;
         c.background = p.bg;
         c.foreground = p.text;
@@ -224,7 +226,7 @@ pub fn apply(id: &str, cx: &mut App) {
         c.selection = alpha(p.accent, 0.35);
         c.muted = p.surface2;
         c.muted_foreground = p.text_dim;
-        c.accent = p.surface2;
+        c.accent = alpha(p.accent, 0.22);
         c.accent_foreground = p.text;
         c.primary = p.accent;
         c.primary_hover = alpha(p.accent, 0.85);
@@ -242,11 +244,18 @@ pub fn apply(id: &str, cx: &mut App) {
         c.button_primary_hover = alpha(p.accent, 0.85);
         c.button_primary_active = alpha(p.accent, 0.7);
         c.button_primary_foreground = hex(0x000000);
+        c.danger = rose();
+        c.danger_hover = alpha(rose(), 0.85);
+        c.danger_active = alpha(rose(), 0.72);
+        c.danger_foreground = hex(0xffffff);
+        c.warning = amber();
+        c.success = emerald();
+        c.info = sky();
         c.popover = p.surface2;
         c.popover_foreground = p.text;
         c.list = p.surface;
-        c.list_hover = p.surface2;
-        c.list_active = p.surface2;
+        c.list_hover = alpha(p.text, 0.08);
+        c.list_active = alpha(p.accent, 0.20);
         c.list_active_border = p.accent;
         c.tab_bar = p.surface;
         c.tab = p.surface;

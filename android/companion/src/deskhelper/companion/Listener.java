@@ -61,11 +61,22 @@ public final class Listener extends NotificationListenerService {
             try (LocalServerSocket server = new LocalServerSocket(SOCKET)) {
                 while (true) {
                     LocalSocket client = server.accept();
-                    int uid = client.getPeerCredentials().getUid();
-                    if (uid == SHELL_UID || uid == 0) {
-                        clients.add(client);
-                    } else {
-                        client.close();
+                    try {
+                        int uid = client.getPeerCredentials().getUid();
+                        if (uid == SHELL_UID || uid == 0) {
+                            OutputStream out = client.getOutputStream();
+                            out.write("ready\n".getBytes(StandardCharsets.US_ASCII));
+                            out.flush();
+                            clients.add(client);
+                        } else {
+                            client.close();
+                        }
+                    } catch (IOException ignored) {
+                        try {
+                            client.close();
+                        } catch (IOException ignored2) {
+                            // Already gone.
+                        }
                     }
                 }
             } catch (IOException e) {

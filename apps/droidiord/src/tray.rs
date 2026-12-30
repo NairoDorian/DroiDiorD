@@ -57,6 +57,11 @@ impl Tray {
         self.shown = Some(state.clone());
     }
 
+    /// Forces the next [`Self::apply`] to rebuild the native menu (e.g. after a failed toggle).
+    pub fn invalidate(&mut self) {
+        self.shown = None;
+    }
+
     /// The device at `index` in the menu shown now.
     pub fn device(&self, index: usize) -> Option<&TrayDevice> {
         self.shown.as_ref()?.devices.get(index)
@@ -227,15 +232,23 @@ impl DroidApp {
     /// own work (AGENTS.md rule 6).
     pub fn show_window(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hwnd) = self.hwnd else { return };
-        self.run(window, cx, async move { dex_wm::set_shown(hwnd, shown) }, move |app, (), _, _| {
+        self.run(window, cx, async move { dex_wm::set_shown(hwnd, shown) }, move |app, (), window, _| {
             app.window_shown = shown;
+            app.sync_tray();
+            if shown {
+                window.activate_window();
+            }
         });
     }
 
     fn on_tray_action(&mut self, action: TrayAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             TrayAction::Toggle => {
-                let in_front = self.window_shown && self.hwnd.is_some_and(dex_wm::in_front);
+                // On Windows, clicking the tray icon moves foreground to the taskbar right before
+                // WM_LBUTTONUP arrives; treat a very recent deactivation as "was in front".
+                let recently_focused =
+                    self.last_deactivated.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(350));
+                let in_front = self.window_shown && (self.hwnd.is_some_and(dex_wm::in_front) || recently_focused);
                 self.show_window(!in_front, window, cx);
             }
             TrayAction::ShowHide => self.show_window(!self.window_shown, window, cx),
@@ -248,6 +261,11 @@ impl DroidApp {
                 } else {
                     self.start_mirror(&serial, window, cx);
                 }
+                // `muda` auto-toggles Win32 checkmarks on click; force a resync so failed starts revert.
+                if let Some(tray) = &mut self.tray {
+                    tray.invalidate();
+                }
+                self.sync_tray();
             }
             TrayAction::Quit => {
                 tracing::info!("quit from the tray");

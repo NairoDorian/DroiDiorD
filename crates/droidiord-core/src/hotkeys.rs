@@ -2,7 +2,7 @@
 //! focus. Windows `RegisterHotKey` on a thread with its own message loop (AGENTS.md rule 6: no
 //! Win32 calls on the UI thread). Each press arrives as [`CoreEvent::Hotkey`].
 
-use crate::{Core, CoreEvent};
+use crate::Core;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hotkey {
@@ -44,7 +44,7 @@ impl Hotkey {
 /// skipped with a log line. Does nothing off Windows.
 pub fn start(core: &Core) {
     #[cfg(windows)]
-    win::start(core.clone());
+    win::start(core.event_sender());
     #[cfg(not(windows))]
     let _ = core;
 }
@@ -52,40 +52,59 @@ pub fn start(core: &Core) {
 #[cfg(windows)]
 mod win {
     use super::Hotkey;
-    use crate::{Core, CoreEvent};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey};
+    use crate::CoreEvent;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::mpsc::UnboundedSender;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 
-    pub fn start(core: Core) {
-        let thread_core = core.clone();
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn start(events: UnboundedSender<CoreEvent>) {
+        if STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let log_events = events.clone();
         let spawned = std::thread::Builder::new().name("hotkeys".into()).spawn(move || {
-            let core = thread_core;
+            let mut registered = Vec::new();
             for (ix, key) in Hotkey::ALL.iter().enumerate() {
+                let id = ix as i32 + 1;
                 let modifiers = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
                 // The virtual-key code of an upper-case letter is its ASCII code. Ids start at 1.
-                if unsafe { RegisterHotKey(None, ix as i32 + 1, modifiers, key.letter() as u32) }.is_err() {
-                    super::log(&core, format!("{} is taken by another program; that shortcut is off", key.keys()));
+                if unsafe { RegisterHotKey(None, id, modifiers, key.letter() as u32) }.is_ok() {
+                    registered.push(id);
+                } else {
+                    let _ = events.send(CoreEvent::Log {
+                        source: "shortcuts".into(),
+                        line: format!("{} is taken by another program; that shortcut is off", key.keys()),
+                    });
                 }
+            }
+            if registered.is_empty() {
+                return;
             }
             let mut msg = MSG::default();
             // 0 = WM_QUIT, -1 = error: both end the loop. Hotkeys go to the thread's queue (no window).
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                 if msg.message == WM_HOTKEY
                     && let Some(key) = Hotkey::ALL.get(msg.wParam.0.wrapping_sub(1))
+                    && events.send(CoreEvent::Hotkey(*key)).is_err()
                 {
-                    core.emit(CoreEvent::Hotkey(*key));
+                    break;
                 }
+            }
+            for id in registered {
+                let _ = unsafe { UnregisterHotKey(None, id) };
             }
         });
         if let Err(e) = spawned {
-            super::log(&core, format!("global shortcuts are off: {e}"));
+            STARTED.store(false, Ordering::Release);
+            let _ = log_events
+                .send(CoreEvent::Log { source: "shortcuts".into(), line: format!("global shortcuts are off: {e}") });
         }
     }
-}
-
-#[cfg(windows)]
-fn log(core: &Core, line: String) {
-    core.emit(CoreEvent::Log { source: "shortcuts".into(), line });
 }
 
 #[cfg(test)]

@@ -1,18 +1,19 @@
 //! Device wall: every connected device at once: previews, tiled mirrors,
 //! broadcast keys, batch install/push/screenshot, and a shell on all.
 
-use super::widgets::{card, chip, heading, hint};
+use super::widgets::{battery_icon, card, chip, empty_with_icon, hint, section_heading, status_dot};
 use crate::app::DroidApp;
 use crate::theme::{self, alpha};
 use droidiord_core::device::keycode;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, FontWeight, Image, ImageFormat, IntoElement, ParentElement, Styled, Window, div,
-    img, px,
+    AnyElement, ClickEvent, Context, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    ParentElement, StatefulInteractiveElement as _, Styled, Window, div, img, px,
 };
 use std::sync::Arc;
 
@@ -31,13 +32,17 @@ impl DroidApp {
             window,
             cx,
             async move { droidiord_core::device::capture_png(&serial).await },
-            move |app, result, _, cx| {
-                if let Ok(png) = result {
+            move |app, result, window, cx| match result {
+                Ok(png) => {
                     let new = Arc::new(Image::from_bytes(ImageFormat::Png, png));
                     // GPUI caches each decoded image by content: release the one replaced.
                     if let Some(old) = app.previews.insert(key, new) {
                         gpui_kit::ImageSource::from(old).remove_asset(cx);
                     }
+                }
+                Err(e) => {
+                    let label = app.device_label(&key);
+                    app.warn(window, cx, format!("Preview failed for {label}: {e}"));
                 }
             },
         );
@@ -131,7 +136,28 @@ impl DroidApp {
         let shell = self.render_wall_shell(cx);
         Self::scroll_column("wall-scroll")
             .child(toolbar)
-            .when(online.is_empty(), |el| el.child(hint(&p, "No online devices.")))
+            .when(online.is_empty(), |el| {
+                el.child(
+                    empty_with_icon(
+                        &p,
+                        IconName::Grid2x2,
+                        "No online devices",
+                        "Connect phones over USB or Wi-Fi to see live previews and control them together.",
+                    )
+                    .child(
+                        Button::new("wall-empty-wifi")
+                            .small()
+                            .primary()
+                            .icon(IconName::Wifi)
+                            .label("Connect over Wi-Fi")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.sidebar_open = true;
+                                this.wireless_open = true;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
             .child(cards)
             .child(shell)
     }
@@ -141,8 +167,9 @@ impl DroidApp {
     fn render_wall_toolbar(&self, online: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
         let selected = self.wall_targets().len();
-        let key = |id: &'static str, name: &'static str, code: u32| {
-            Button::new(id).xsmall().label(name).on_click(
+        let none = selected == 0;
+        let key = |id: &'static str, icon: IconName, name: &'static str, code: u32| {
+            Button::new(id).xsmall().icon(icon).label(name).disabled(none).on_click(
                 cx.listener(move |this, _: &ClickEvent, window, cx| this.wall_broadcast_key(name, code, window, cx)),
             )
         };
@@ -152,9 +179,11 @@ impl DroidApp {
                 h_flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(heading(&p, format!("{selected} of {online} selected")))
+                    .items_center()
+                    .child(section_heading(&p, IconName::Grid2x2, format!("{selected} of {online} selected")))
                     .child(Button::new("wall-all").xsmall().ghost().label("Select all").on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
+                            this.wall_user_cleared = false;
                             this.wall_selection =
                                 this.devices.iter().filter(|d| d.is_online()).map(|d| d.serial.clone()).collect();
                             cx.notify();
@@ -162,60 +191,85 @@ impl DroidApp {
                     )))
                     .child(Button::new("wall-none").xsmall().ghost().label("Clear").on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
+                            this.wall_user_cleared = true;
                             this.wall_selection.clear();
                             cx.notify();
                         },
                     )))
                     .child(div().flex_1())
-                    .child(Button::new("wall-previews").small().label("Refresh previews").on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| {
-                            for serial in this.wall_targets() {
-                                this.refresh_preview(serial, window, cx);
-                            }
-                        },
-                    )))
+                    .child(
+                        Button::new("wall-previews")
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("Refresh previews")
+                            .disabled(none)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                for serial in this.wall_targets() {
+                                    this.refresh_preview(serial, window, cx);
+                                }
+                            })),
+                    )
                     .child(
                         Button::new("wall-tile")
                             .small()
                             .primary()
+                            .icon(IconName::LayoutGrid)
+                            .disabled(none)
                             .label(format!("Tile & mirror ({selected})"))
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, window, cx| this.wall_tile_and_mirror(window, cx)),
                             ),
                     )
-                    .child(Button::new("wall-stop").small().danger().label("Stop all").on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| {
-                            for serial in this.wall_targets() {
-                                this.stop_mirror(&serial, window, cx);
-                            }
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        Button::new("wall-stop")
+                            .small()
+                            .danger()
+                            .icon(IconName::Square)
+                            .label("Stop all")
+                            .disabled(none)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                for serial in this.wall_targets() {
+                                    this.stop_mirror(&serial, window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 h_flex()
                     .gap_1()
                     .flex_wrap()
+                    .items_center()
                     .child(hint(&p, "Broadcast:"))
-                    .child(key("b-home", "Home", keycode::HOME))
-                    .child(key("b-back", "Back", keycode::BACK))
-                    .child(key("b-recents", "Recents", keycode::APP_SWITCH))
-                    .child(key("b-power", "Power", keycode::POWER))
-                    .child(key("b-wake", "Wake", keycode::WAKEUP))
-                    .child(key("b-vdown", "Vol −", keycode::VOLUME_DOWN))
-                    .child(key("b-vup", "Vol +", keycode::VOLUME_UP))
+                    .child(key("b-home", IconName::House, "Home", keycode::HOME))
+                    .child(key("b-back", IconName::ArrowLeft, "Back", keycode::BACK))
+                    .child(key("b-recents", IconName::SquareStack, "Recents", keycode::APP_SWITCH))
+                    .child(key("b-power", IconName::Power, "Power", keycode::POWER))
+                    .child(key("b-wake", IconName::Sun, "Wake", keycode::WAKEUP))
+                    .child(key("b-vdown", IconName::Volume1, "Vol −", keycode::VOLUME_DOWN))
+                    .child(key("b-vup", IconName::Volume2, "Vol +", keycode::VOLUME_UP))
                     .child(div().flex_1())
                     .child(
-                        Button::new("wall-shots").xsmall().label("Screenshot all").on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| this.wall_screenshot_all(window, cx)),
-                        ),
+                        Button::new("wall-shots")
+                            .xsmall()
+                            .icon(IconName::Camera)
+                            .label("Screenshot all")
+                            .disabled(none)
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| this.wall_screenshot_all(window, cx)),
+                            ),
                     )
-                    .child(Button::new("wall-send").xsmall().label("Install / push to all…").on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| {
-                            let targets = this.wall_targets();
-                            this.pick_and_send_files(targets, window, cx);
-                        },
-                    ))),
+                    .child(
+                        Button::new("wall-send")
+                            .xsmall()
+                            .icon(IconName::Upload)
+                            .label("Push to all…")
+                            .disabled(none)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                let targets = this.wall_targets();
+                                this.pick_and_send_files(targets, window, cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -226,7 +280,8 @@ impl DroidApp {
             let serial = device.serial.clone();
             let checked = self.wall_selection.contains(&serial);
             let running = self.running.contains(&serial);
-            let battery = self.telemetry.get(&serial).and_then(|t| t.battery_level);
+            let battery =
+                self.telemetry.get(&serial).and_then(|t| Some((t.battery_level?, t.is_charging == Some(true))));
             let (check_serial, mirror_serial, preview_serial, home_serial, shot_serial) =
                 (serial.clone(), serial.clone(), serial.clone(), serial.clone(), serial.clone());
             let preview = match self.previews.get(&serial) {
@@ -238,11 +293,13 @@ impl DroidApp {
                 .child(
                     h_flex()
                         .gap_2()
+                        .items_center()
                         .child(
                             Checkbox::new(gpui_kit::ElementId::Name(format!("wall-check-{serial}").into()))
                                 .checked(checked)
                                 .on_change(cx.listener(move |this, v: &bool, _, cx| {
                                     if *v {
+                                        this.wall_user_cleared = false;
                                         this.wall_selection.insert(check_serial.clone());
                                     } else {
                                         this.wall_selection.remove(&check_serial);
@@ -255,19 +312,31 @@ impl DroidApp {
                                 .flex_1()
                                 .min_w_0()
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::BOLD)
-                                        .truncate()
-                                        .child(self.device_label(&serial)),
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .when(running, |el| el.child(status_dot(theme::emerald(), 6.0)))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .truncate()
+                                                .child(self.device_label(&serial)),
+                                        ),
                                 )
                                 .child(div().text_xs().text_color(p.text_dim).truncate().child(serial.clone())),
                         )
-                        .children(
-                            battery
-                                .map(|b| chip(if b > 20 { theme::emerald() } else { theme::rose() }, format!("{b}%"))),
-                        )
-                        .when(running, |el| el.child(chip(theme::emerald(), "Live"))),
+                        .when_some(battery, |el, (level, charging)| {
+                            let color = if level > 20 { theme::emerald() } else { theme::rose() };
+                            el.child(
+                                h_flex()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(color)
+                                    .child(Icon::new(battery_icon(level, charging)).xsmall())
+                                    .child(format!("{level}%")),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -283,10 +352,17 @@ impl DroidApp {
                 .child(
                     h_flex()
                         .gap_1()
+                        .items_center()
                         .child(
                             Button::new(gpui_kit::ElementId::Name(format!("wall-mirror-{serial}").into()))
                                 .xsmall()
-                                .map(|b| if running { b.danger().label("Stop") } else { b.primary().label("Mirror") })
+                                .map(|b| {
+                                    if running {
+                                        b.danger().icon(IconName::Square).label("Stop")
+                                    } else {
+                                        b.primary().icon(IconName::Play).label("Mirror")
+                                    }
+                                })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     if this.running.contains(&mirror_serial) {
                                         this.stop_mirror(&mirror_serial, window, cx);
@@ -296,11 +372,13 @@ impl DroidApp {
                                     cx.notify();
                                 })),
                         )
+                        .child(div().flex_1())
                         .child(
                             Button::new(gpui_kit::ElementId::Name(format!("wall-prev-{serial}").into()))
                                 .xsmall()
                                 .ghost()
-                                .label("Preview")
+                                .icon(IconName::RefreshCw)
+                                .tooltip("Refresh preview")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.refresh_preview(preview_serial.clone(), window, cx)
                                 })),
@@ -309,7 +387,8 @@ impl DroidApp {
                             Button::new(gpui_kit::ElementId::Name(format!("wall-home-{serial}").into()))
                                 .xsmall()
                                 .ghost()
-                                .label("Home")
+                                .icon(IconName::House)
+                                .tooltip("Home")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.send_key(home_serial.clone(), keycode::HOME, window, cx)
                                 })),
@@ -318,7 +397,8 @@ impl DroidApp {
                             Button::new(gpui_kit::ElementId::Name(format!("wall-shot-{serial}").into()))
                                 .xsmall()
                                 .ghost()
-                                .label("Shot")
+                                .icon(IconName::Camera)
+                                .tooltip("Screenshot")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.screenshot(shot_serial.clone(), window, cx)
                                 })),
@@ -330,8 +410,9 @@ impl DroidApp {
 
     fn render_wall_shell(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
+        let mono = gpui_kit::component::ActiveTheme::theme(&**cx).mono_font_family.clone();
         let mut results = v_flex().gap_1();
-        for (serial, result) in &self.wall_results {
+        for (i, (serial, result)) in self.wall_results.iter().enumerate() {
             let (color, text) = match result {
                 Ok(out) if out.is_empty() => (theme::emerald(), "(ok, empty output)".to_string()),
                 Ok(out) => (theme::emerald(), out.clone()),
@@ -349,21 +430,41 @@ impl DroidApp {
                             .child(div().text_xs().font_weight(FontWeight::BOLD).child(self.device_label(serial)))
                             .child(chip(color, if result.is_ok() { "OK" } else { "Error" })),
                     )
-                    .child(div().text_xs().text_color(p.text_dim).child(text)),
+                    .child(
+                        div()
+                            .id(gpui_kit::ElementId::Name(format!("wall-out-{i}").into()))
+                            .max_h(px(220.0))
+                            .overflow_y_scroll()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(p.text_dim)
+                            .child(text),
+                    ),
             );
         }
 
         card(&p)
-            .child(heading(&p, "Shell on all selected"))
+            .child(section_heading(&p, IconName::Terminal, "Shell on all selected"))
             .child(
-                h_flex().gap_2().child(div().flex_1().child(Input::new(&self.inputs.shell_command).small())).child(
-                    Button::new("wall-shell")
-                        .small()
-                        .primary()
-                        .label("Run")
-                        .loading(self.is_busy("shell"))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.wall_run_shell(window, cx))),
-                ),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.inputs.shell_command)
+                                .small()
+                                .prefix(Icon::new(IconName::Terminal).xsmall())
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(
+                        Button::new("wall-shell")
+                            .small()
+                            .primary()
+                            .icon(IconName::Play)
+                            .label("Run")
+                            .loading(self.is_busy("shell"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.wall_run_shell(window, cx))),
+                    ),
             )
             .child(h_flex().gap_1().children(
                 ["wm size", "dumpsys battery | grep level", "getprop ro.product.model"].map(|cmd| {

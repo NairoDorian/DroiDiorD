@@ -45,11 +45,32 @@ pub(crate) fn newest_first(list: Vec<PhoneNotification>) -> Vec<PhoneNotificatio
     list
 }
 
+#[derive(Clone, Copy)]
+enum TextField {
+    Title,
+    Text,
+    BigText,
+}
+
 /// Parses the "Notification List" section of `dumpsys notification`.
 pub fn parse(dump: &str) -> Vec<PhoneNotification> {
     let mut list = Vec::new();
     let mut current: Option<PhoneNotification> = None;
     let mut in_list = false;
+    let mut in_extras = false;
+    let mut open_parens: usize = 0;
+    let mut active_field: Option<TextField> = None;
+    let mut big_text = String::new();
+    let flush = |list: &mut Vec<PhoneNotification>, current: &mut Option<PhoneNotification>, big: &mut String| {
+        if let Some(mut n) = current.take() {
+            if n.text.is_empty() && !big.is_empty() {
+                n.text = std::mem::take(big);
+            } else {
+                big.clear();
+            }
+            list.push(n);
+        }
+    };
     for line in dump.lines() {
         let line = line.trim_end_matches('\r');
         let trimmed = line.trim_start();
@@ -61,11 +82,43 @@ pub fn parse(dump: &str) -> Vec<PhoneNotification> {
         if !in_list {
             continue;
         }
-        if indent <= 2 && !trimmed.is_empty() {
+        if let Some(field_kind) = active_field {
+            if open_parens > 0 {
+                let mut text_part = line;
+                if let Some((before, _)) = line.rsplit_once(')') {
+                    let closes = line.matches(')').count();
+                    let opens = line.matches('(').count();
+                    if closes >= open_parens + opens {
+                        text_part = before;
+                        open_parens = 0;
+                        active_field = None;
+                    } else {
+                        open_parens = open_parens + opens - closes;
+                    }
+                }
+                if let Some(n) = current.as_mut() {
+                    let dest = match field_kind {
+                        TextField::Title => &mut n.title,
+                        TextField::Text => &mut n.text,
+                        TextField::BigText => &mut big_text,
+                    };
+                    dest.push('\n');
+                    dest.push_str(text_part);
+                }
+                continue;
+            }
+            active_field = None;
+        }
+        if in_extras && trimmed == "}" {
+            in_extras = false;
+            continue;
+        }
+        if !in_extras && indent <= 2 && !trimmed.is_empty() {
             break; // the next section
         }
         if let Some(header) = trimmed.strip_prefix("NotificationRecord(") {
-            list.extend(current.take());
+            flush(&mut list, &mut current, &mut big_text);
+            in_extras = false;
             current = Some(PhoneNotification {
                 package: field(header, "pkg=").unwrap_or_default().to_string(),
                 key: field(header, "key=").map(|k| k.trim_end_matches(':').to_string()).unwrap_or_default(),
@@ -74,24 +127,44 @@ pub fn parse(dump: &str) -> Vec<PhoneNotification> {
             continue;
         }
         let Some(n) = current.as_mut() else { continue };
-        if let Some(flags) = trimmed.strip_prefix("flags=") {
-            n.ongoing = flags.split('|').any(|f| f == "ONGOING_EVENT");
-            n.group_summary = flags.split('|').any(|f| f == "GROUP_SUMMARY");
+        if trimmed == "extras={" {
+            in_extras = true;
+        } else if let Some(flags) = trimmed.strip_prefix("flags=") {
+            if let Some(hex) = flags.strip_prefix("0x").and_then(|h| u32::from_str_radix(h.trim(), 16).ok()) {
+                n.ongoing = (hex & 0x2) != 0;
+                n.group_summary = (hex & 0x200) != 0;
+            } else {
+                n.ongoing = flags.split('|').any(|f| f == "ONGOING_EVENT");
+                n.group_summary = flags.split('|').any(|f| f == "GROUP_SUMMARY");
+            }
         } else if let Some(when) = trimmed.strip_prefix("when=") {
             n.when_ms = when.split('/').next().and_then(|v| v.parse().ok()).filter(|v| *v > 0);
         } else if let Some(v) = trimmed.strip_prefix("android.title=") {
-            n.title = extra_value(v);
+            let (val, unclosed) = parse_extra_start(v);
+            n.title = val;
+            if unclosed > 0 {
+                open_parens = unclosed;
+                active_field = Some(TextField::Title);
+            }
         } else if let Some(v) = trimmed.strip_prefix("android.text=") {
-            n.text = extra_value(v);
-        } else if n.text.is_empty()
-            && let Some(v) = trimmed.strip_prefix("android.bigText=")
-        {
-            n.text = extra_value(v);
+            let (val, unclosed) = parse_extra_start(v);
+            n.text = val;
+            if unclosed > 0 {
+                open_parens = unclosed;
+                active_field = Some(TextField::Text);
+            }
+        } else if let Some(v) = trimmed.strip_prefix("android.bigText=") {
+            let (val, unclosed) = parse_extra_start(v);
+            big_text = val;
+            if unclosed > 0 {
+                open_parens = unclosed;
+                active_field = Some(TextField::BigText);
+            }
         } else if let Some(title) = action_title(trimmed) {
             n.actions.push(NotificationAction { title, reply: false });
         }
     }
-    list.extend(current);
+    flush(&mut list, &mut current, &mut big_text);
     list
 }
 
@@ -108,13 +181,23 @@ fn field<'a>(header: &'a str, name: &str) -> Option<&'a str> {
     Some(value.split(' ').next().unwrap_or(value))
 }
 
-/// `String (text)` / `SpannableString (text)` to `text`; `null` to empty.
-fn extra_value(v: &str) -> String {
-    let inner = match v.split_once(" (") {
-        Some((_, rest)) => rest.strip_suffix(')').unwrap_or(rest),
-        None => v,
+/// `String (text)` / `SpannableString (text)` to `(text, unclosed_parens)`; `null` to empty.
+fn parse_extra_start(v: &str) -> (String, usize) {
+    let Some((_, rest)) = v.split_once(" (") else {
+        return (if v == "null" { String::new() } else { v.to_string() }, 0);
     };
-    if inner == "null" { String::new() } else { inner.to_string() }
+    let opens = rest.matches('(').count();
+    let closes = rest.matches(')').count();
+    if closes > opens
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return (inner.to_string(), 0);
+    }
+    if closes == 0 && opens == 0 {
+        return (rest.to_string(), 1);
+    }
+    let unclosed = (1 + opens).saturating_sub(closes);
+    if unclosed == 0 { (rest.strip_suffix(')').unwrap_or(rest).to_string(), 0) } else { (rest.to_string(), unclosed) }
 }
 
 #[cfg(test)]
@@ -177,5 +260,40 @@ mod tests {
         let titles: Vec<_> = list[2].actions.iter().map(|a| a.title.as_str()).collect();
         assert_eq!(titles, ["Mark as read", "Reply"]);
         assert!(list[1].actions.is_empty());
+    }
+
+    #[test]
+    fn parses_multiline_extras_and_hex_flags() {
+        let dump = "Current Notification Manager state:
+  Notification List:
+    NotificationRecord(0x1: pkg=com.chat user=UserHandle{0} id=1 tag=null importance=4 key=k1: Notification(channel=c))
+      flags=0x202
+      notification=
+            when=1000/1000
+            extras={
+                android.title=String (Alice)
+                android.text=String (Line 1
+Line 2)
+                android.reduced.images=Boolean (true)
+            }
+    NotificationRecord(0x2: pkg=com.mail user=UserHandle{0} id=2 tag=null importance=3 key=k2: Notification(channel=m))
+      flags=0x0
+      notification=
+            when=2000/2000
+            extras={
+                android.title=String (Bob)
+                android.text=String (Hello)
+            }
+";
+        let list = parse(dump);
+        assert_eq!(list.len(), 2);
+        let first = list.iter().find(|n| n.key == "k1").unwrap();
+        assert!(first.ongoing);
+        assert!(first.group_summary);
+        assert_eq!(first.text, "Line 1\nLine 2");
+        let second = list.iter().find(|n| n.key == "k2").unwrap();
+        assert!(!second.ongoing && !second.group_summary);
+        assert_eq!(second.title, "Bob");
+        assert_eq!(second.text, "Hello");
     }
 }

@@ -59,29 +59,60 @@ fn payload(source_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let a = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let b = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    if cfg!(windows) { a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()) } else { a == b }
+}
+
 /// Copy the running build into `install`, register it, and return the
 /// installed executable. Installing over an existing copy keeps the replaced
 /// files in `.previous/`.
 pub fn install_from(source_exe: &Path, install: &Path, facts: &BuildFacts) -> Result<PathBuf> {
     let source_dir = source_exe.parent().ok_or_else(|| Error::Other("the executable has no folder".into()))?;
-    if source_dir == install {
+    std::fs::create_dir_all(install)?;
+    if same_folder(source_dir, install) {
         return Err(Error::Other(format!("{} already runs from its install folder", brand::NAME)));
     }
-    std::fs::create_dir_all(install)?;
     let previous = install.join(crate::apply::PREVIOUS_DIR);
-    for relative in payload(source_dir) {
-        let from = if relative == Path::new(&brand::exe_file()) {
-            source_exe.to_path_buf()
-        } else {
-            source_dir.join(&relative)
-        };
-        let to = install.join(&relative);
-        if to.exists() {
-            std::fs::create_dir_all(&previous)?;
-            let _ = std::fs::remove_file(previous.join(&relative));
-            std::fs::rename(&to, previous.join(&relative))?;
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut added: Vec<PathBuf> = Vec::new();
+    let copy_result = (|| -> std::io::Result<()> {
+        for relative in payload(source_dir) {
+            let from = if relative == Path::new(&brand::exe_file()) {
+                source_exe.to_path_buf()
+            } else {
+                source_dir.join(&relative)
+            };
+            let to = install.join(&relative);
+            if to.exists() {
+                std::fs::create_dir_all(&previous)?;
+                let mut aside = previous.join(&relative);
+                if std::fs::remove_file(&aside).is_err() && aside.exists() {
+                    aside =
+                        install.join(format!("{}.{}", crate::apply::PREVIOUS_DIR, std::process::id())).join(&relative);
+                    if let Some(parent) = aside.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::rename(&to, &aside)?;
+                moved.push((aside, to.clone()));
+            } else {
+                added.push(to.clone());
+            }
+            std::fs::copy(&from, &to)?;
         }
-        std::fs::copy(&from, &to)?;
+        Ok(())
+    })();
+    if let Err(e) = copy_result {
+        for path in added {
+            let _ = std::fs::remove_file(path);
+        }
+        for (aside, to) in moved {
+            let _ = std::fs::remove_file(&to);
+            let _ = std::fs::rename(aside, to);
+        }
+        return Err(e.into());
     }
     let record = InstallRecord {
         version: facts.version.clone(),
@@ -111,15 +142,26 @@ fn register(exe: &Path, record: &InstallRecord) {
     if let Some(dirs) = directories::BaseDirs::new() {
         let shortcut =
             dirs.data_dir().join(r"Microsoft\Windows\Start Menu\Programs").join(format!("{}.lnk", brand::NAME));
-        let script = format!(
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Description='{}';$s.Save()",
-            shortcut.display().to_string().replace('\'', "''"),
-            exe.display().to_string().replace('\'', "''"),
-            exe.parent().map(|p| p.display().to_string()).unwrap_or_default().replace('\'', "''"),
-            brand::NAME.replace('\'', "''"),
+        // Pass paths via environment variables instead of interpolating into PowerShell code
+        // (avoids quote/Unicode-apostrophe injection).
+        let (env_link, env_exe, env_work, env_desc) = (
+            brand::env("INSTALL_LINK"),
+            brand::env("INSTALL_EXE"),
+            brand::env("INSTALL_DIR_WORK"),
+            brand::env("INSTALL_DESC"),
         );
+        let script = format!(
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:{env_link});\
+             $s.TargetPath=$env:{env_exe};$s.WorkingDirectory=$env:{env_work};\
+             $s.Description=$env:{env_desc};$s.Save()"
+        );
+        let work_dir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default();
         let status = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env(&env_link, &shortcut)
+            .env(&env_exe, exe)
+            .env(&env_work, work_dir)
+            .env(&env_desc, brand::NAME)
             .creation_flags(CREATE_NO_WINDOW)
             .status();
         if !status.is_ok_and(|s| s.success()) {
@@ -175,13 +217,23 @@ pub fn uninstall(install: &Path) -> Result<()> {
             .args(["delete", uninstall_key().as_str(), "/f"])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
+        let (env_dir, env_pid) = (brand::env("UNINSTALL_DIR"), brand::env("UNINSTALL_PID"));
         let script = format!(
-            "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '{}' -Recurse -Force",
-            install.display().to_string().replace('\'', "''")
+            "$p=[int]$env:{env_pid}; if ($p -gt 0) {{ Wait-Process -Id $p -Timeout 15 -ErrorAction SilentlyContinue }}; \
+             for ($i=0; $i -lt 10; $i++) {{ \
+               if (-not (Test-Path -LiteralPath $env:{env_dir})) {{ break }}; \
+               Remove-Item -LiteralPath $env:{env_dir} -Recurse -Force -ErrorAction SilentlyContinue; \
+               Start-Sleep -Milliseconds 300 \
+             }}"
         );
-        crate::platform::spawn_detached(
+        let install_str = install.display().to_string();
+        let pid_str = std::process::id().to_string();
+        let temp_dir = std::env::temp_dir();
+        crate::platform::spawn_detached_in_with_env(
             Path::new("powershell"),
             &["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script],
+            Some(&temp_dir),
+            &[(&env_dir, &install_str), (&env_pid, &pid_str)],
         )?;
     }
     #[cfg(not(windows))]

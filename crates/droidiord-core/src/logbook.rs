@@ -55,6 +55,8 @@ pub struct LogLine {
 pub struct Logbook {
     lines: VecDeque<LogLine>,
     next_id: u64,
+    errors: usize,
+    warns: usize,
 }
 
 impl Logbook {
@@ -63,8 +65,19 @@ impl Logbook {
     }
 
     pub fn push_with_level(&mut self, source: &str, line: &str, level: Level) {
-        if self.lines.len() >= MAX_LINES {
-            self.lines.pop_front();
+        if self.lines.len() >= MAX_LINES
+            && let Some(evicted) = self.lines.pop_front()
+        {
+            match evicted.level {
+                Level::Error => self.errors = self.errors.saturating_sub(1),
+                Level::Warn => self.warns = self.warns.saturating_sub(1),
+                _ => {}
+            }
+        }
+        match level {
+            Level::Error => self.errors += 1,
+            Level::Warn => self.warns += 1,
+            _ => {}
         }
         self.lines.push_back(LogLine {
             id: self.next_id,
@@ -74,6 +87,14 @@ impl Logbook {
             level,
         });
         self.next_id += 1;
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.errors
+    }
+
+    pub fn warn_count(&self) -> usize {
+        self.warns
     }
 
     pub fn len(&self) -> usize {
@@ -86,6 +107,8 @@ impl Logbook {
 
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.errors = 0;
+        self.warns = 0;
     }
 
     /// Lines matching `level` (all when `None`) and `query` (in the line or
@@ -151,5 +174,24 @@ mod tests {
         assert_eq!(book.filtered(Some(Level::Error), "").len(), 2);
         assert_eq!(book.filtered(None, "b").len(), 1);
         assert_eq!(book.tail_of("A", 5), vec!["INFO: one".to_string(), "ERROR: three".to_string()]);
+    }
+
+    #[test]
+    fn tracks_error_and_warn_counts_across_eviction_and_clear() {
+        let mut book = Logbook::default();
+        book.push_with_level("A", "boom", Level::Error);
+        book.push_with_level("A", "careful", Level::Warn);
+        for i in 0..MAX_LINES {
+            book.push_with_level("A", &format!("ok {i}"), Level::Info);
+        }
+        // Both initial Error and Warn were evicted when MAX_LINES + 2 items were pushed.
+        assert_eq!(book.error_count(), 0);
+        assert_eq!(book.warn_count(), 0);
+
+        book.push_with_level("A", "err", Level::Error);
+        book.push_with_level("A", "warn", Level::Warn);
+        assert_eq!((book.error_count(), book.warn_count()), (1, 1));
+        book.clear();
+        assert_eq!((book.error_count(), book.warn_count()), (0, 0));
     }
 }

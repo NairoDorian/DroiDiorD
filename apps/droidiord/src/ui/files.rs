@@ -1,13 +1,16 @@
 //! Files tab: browse the phone's storage and copy files both ways, over plain adb
 //! with nothing installed on the phone.
 
-use super::widgets::hint;
+use super::widgets::{hint, section_heading, select_with_icon};
 use crate::app::{DroidApp, Modal, Tab};
 use crate::theme::{self, alpha};
 use droidiord_core::files::{self, EntryKind, PushProgress, RemoteEntry};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Side, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, ElementId, InteractiveElement, IntoElement, ParentElement,
@@ -26,6 +29,12 @@ pub struct Transfers {
     next_id: u64,
     /// A redraw timer runs while a copy does.
     ticking: bool,
+}
+
+impl Transfers {
+    pub fn active_count(&self) -> usize {
+        self.items.iter().filter(|t| t.is_active()).count()
+    }
 }
 
 pub struct Transfer {
@@ -63,11 +72,12 @@ pub struct FilesView {
     pub error: Option<String>,
     pub loading: bool,
     pub loaded: bool,
+    pub generation: u64,
 }
 
 impl Default for FilesView {
     fn default() -> Self {
-        Self { dir: "/sdcard".into(), entries: Vec::new(), error: None, loading: false, loaded: false }
+        Self { dir: "/sdcard".into(), entries: Vec::new(), error: None, loading: false, loaded: false, generation: 0 }
     }
 }
 
@@ -77,13 +87,16 @@ impl DroidApp {
         let view = self.files.entry(serial.to_string()).or_default();
         view.dir = dir.clone();
         view.loading = true;
+        view.generation = view.generation.wrapping_add(1);
+        let generation = view.generation;
+        cx.notify();
         let target = serial.to_string();
         let key = serial.to_string();
         let listing = dir.clone();
         self.run(window, cx, async move { files::list_dir(&target, &listing).await }, move |app, result, _, _| {
             let Some(view) = app.files.get_mut(&key) else { return };
             // The user may have moved on while this folder loaded.
-            if view.dir != dir {
+            if view.generation != generation || view.dir != dir {
                 return;
             }
             view.loading = false;
@@ -287,7 +300,10 @@ impl DroidApp {
                     Ok(()) => app.success(window, cx, format!("Deleted {name}")),
                     Err(e) => app.error(window, cx, format!("Could not delete {name}: {e}")),
                 }
-                app.open_phone_folder(&serial, files::parent(&path), window, cx);
+                let target_dir = files::parent(&path);
+                if app.files.get(&serial).is_some_and(|v| v.dir == target_dir) {
+                    app.open_phone_folder(&serial, target_dir, window, cx);
+                }
             });
         });
     }
@@ -307,7 +323,10 @@ impl DroidApp {
             async move { files::rename(&target, &path, &name).await },
             move |app, result, window, cx| match result {
                 Ok(to) => {
-                    app.open_phone_folder(&serial, files::parent(&to), window, cx);
+                    let target_dir = files::parent(&to);
+                    if app.files.get(&serial).is_some_and(|v| v.dir == target_dir) {
+                        app.open_phone_folder(&serial, target_dir, window, cx);
+                    }
                 }
                 Err(e) => app.error(window, cx, format!("Could not rename: {e}")),
             },
@@ -329,7 +348,11 @@ impl DroidApp {
             cx,
             async move { files::make_dir(&target, &parent, &name).await },
             move |app, result, window, cx| match result {
-                Ok(_) => app.open_phone_folder(&serial, dir, window, cx),
+                Ok(_) => {
+                    if app.files.get(&serial).is_some_and(|v| v.dir == dir) {
+                        app.open_phone_folder(&serial, dir, window, cx);
+                    }
+                }
                 Err(e) => app.error(window, cx, format!("Could not create the folder: {e}")),
             },
         );
@@ -341,19 +364,31 @@ impl DroidApp {
         }
         let p = theme::palette(cx);
         let serial = self.selected.clone().unwrap_or_default();
+        let online = self.devices.iter().any(|d| d.serial == serial && d.is_online());
+        let query = self.input_text(&self.inputs.files_search, cx).to_lowercase();
         let default_view = FilesView::default();
         let view = self.files.get(&serial).unwrap_or(&default_view);
+        let filtered_count =
+            view.entries.iter().filter(|e| query.is_empty() || e.name.to_lowercase().contains(&query)).count();
         // Only the rows in sight are built, so folders with thousands of files stay quick.
         let list_serial = serial.clone();
         let list = gpui_kit::uniform_list(
             "files-list",
-            view.entries.len(),
+            filtered_count,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let query = this.input_text(&this.inputs.files_search, cx).to_lowercase();
                 let Some(view) = this.files.get(&list_serial) else { return Vec::new() };
-                let range = range.start.min(view.entries.len())..range.end.min(view.entries.len());
+                let matches: Vec<(usize, &RemoteEntry)> = view
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| query.is_empty() || e.name.to_lowercase().contains(&query))
+                    .collect();
+                let range = range.start.min(matches.len())..range.end.min(matches.len());
                 range
-                    .map(|ix| {
-                        this.render_file_row(&list_serial, &view.dir, ix, &view.entries[ix], cx).into_any_element()
+                    .map(|pos| {
+                        let (ix, entry) = matches[pos];
+                        this.render_file_row(&list_serial, &view.dir, ix, entry, cx).into_any_element()
                     })
                     .collect()
             }),
@@ -364,16 +399,45 @@ impl DroidApp {
             Some("Reading the folder…".into())
         } else if view.loaded && view.entries.is_empty() {
             Some("This folder is empty.".into())
+        } else if view.loaded && filtered_count == 0 {
+            Some("No files match the filter.".into())
         } else {
             None
         };
+        let columns = h_flex()
+            .w_full()
+            .gap_3()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(p.border)
+            .text_xs()
+            .text_color(p.text_dim)
+            .child(div().flex_1().child("NAME"))
+            .child(div().w(px(80.0)).flex_none().text_right().child("SIZE"))
+            .child(div().w(px(120.0)).flex_none().child("MODIFIED"))
+            .child(div().w(px(230.0)).flex_none().text_right().child("ACTIONS"));
         v_flex()
             .size_full()
             .p_4()
-            .gap_3()
-            .child(self.render_files_toolbar(&serial, &view.dir, view.loading, cx))
-            .child(hint(&p, "Drop files from the PC on this window to copy them into this folder."))
+            .gap_2p5()
+            .child(self.render_files_toolbar(&serial, &view.dir, view.loading, online, cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div().w(px(280.0)).child(
+                            Input::new(&self.inputs.files_search)
+                                .small()
+                                .prefix(Icon::new(IconName::Search).xsmall())
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(hint(&p, "Drop files from the PC on this window to copy them into this folder.")),
+            )
             .children(self.render_transfers(&serial, cx))
+            .child(columns)
             .children(status.map(|s| hint(&p, s)))
             .child(list.flex_1().min_h_0())
             .into_any_element()
@@ -381,15 +445,17 @@ impl DroidApp {
 
     /// The copy queue of one device, with progress and Cancel; nothing when it is empty.
     fn render_transfers(&self, serial: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let mine: Vec<&Transfer> = self.transfers.items.iter().filter(|t| t.serial == serial).collect();
+        let mut mine: Vec<&Transfer> = self.transfers.items.iter().filter(|t| t.serial == serial).collect();
         if mine.is_empty() {
             return None;
         }
+        mine.reverse();
+        mine.sort_by_key(|t| u8::from(t.state != TransferState::Running));
         let p = theme::palette(cx);
         let active = mine.iter().any(|t| t.is_active());
         let clear_serial = serial.to_string();
-        let mut list = v_flex().gap_1().max_h(px(180.0)).overflow_hidden();
-        for t in mine.into_iter().rev() {
+        let mut list = v_flex().id("transfers-list").gap_1().max_h(px(180.0)).overflow_y_scroll();
+        for t in mine {
             let id = t.id;
             let status: AnyElement = match &t.state {
                 TransferState::Running => {
@@ -428,8 +494,11 @@ impl DroidApp {
                     }),
             );
         }
-        let header =
-            h_flex().gap_2().child(div().flex_1().text_sm().child("Copies to the phone")).when(!active, |el| {
+        let header = h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().flex_1().child(section_heading(&p, IconName::Upload, "Copies to the phone")))
+            .when(!active, |el| {
                 el.child(Button::new("transfers-clear").xsmall().ghost().label("Clear").on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.transfers.items.retain(|t| t.serial != clear_serial);
@@ -454,6 +523,7 @@ impl DroidApp {
         serial: &str,
         dir: &str,
         loading: bool,
+        online: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let p = theme::palette(cx);
@@ -467,29 +537,87 @@ impl DroidApp {
             if ix > 1 {
                 crumbs = crumbs.child(div().text_xs().text_color(p.text_dim).child("/"));
             }
-            crumbs = crumbs.child(open(format!("crumb-{ix}"), label, path, serial.to_string()));
+            crumbs = crumbs.child(open(format!("crumb-{ix}"), label, path, serial.to_string()).disabled(!online));
         }
         let (pick_serial, save_serial, save_dir) = (serial.to_string(), serial.to_string(), dir.to_string());
+        let jump_serial = serial.to_string();
         let new_folder = Modal::NewPhoneFolder { serial: serial.to_string(), dir: dir.to_string() };
+        let quick_folders = vec![
+            ("Storage (/sdcard)".into(), "/sdcard".into()),
+            ("Downloads".into(), "/sdcard/Download".into()),
+            ("Camera (DCIM)".into(), "/sdcard/DCIM".into()),
+            ("Pictures".into(), "/sdcard/Pictures".into()),
+            ("Documents".into(), "/sdcard/Documents".into()),
+        ];
         h_flex()
-            .gap_2()
-            .child(open("files-up".into(), "Up".into(), files::parent(dir), serial.to_string()).disabled(dir == "/"))
-            .child(open("files-refresh".into(), "Refresh".into(), dir.to_string(), serial.to_string()).loading(loading))
+            .gap_1p5()
+            .flex_wrap()
+            .child(
+                open("files-up".into(), String::new(), files::parent(dir), serial.to_string())
+                    .icon(IconName::ArrowUp)
+                    .tooltip("Parent folder")
+                    .disabled(!online || dir == "/"),
+            )
+            .child(
+                open("files-refresh".into(), String::new(), dir.to_string(), serial.to_string())
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Refresh folder")
+                    .loading(loading)
+                    .disabled(!online),
+            )
+            .child(select_with_icon(
+                "files-quick",
+                IconName::HardDrive,
+                quick_folders,
+                dir,
+                "Quick folders",
+                !online,
+                super::widgets::picker(cx, move |app, target_dir, window, cx| {
+                    app.open_phone_folder(&jump_serial, target_dir, window, cx);
+                }),
+            ))
             .child(crumbs)
-            .child(Button::new("files-mkdir").small().label("New folder").on_click(
-                cx.listener(move |this, _: &ClickEvent, window, cx| this.open_modal(new_folder.clone(), window, cx)),
-            ))
-            .child(Button::new("files-push").small().label("Copy files here…").on_click(cx.listener(
-                move |this, _: &ClickEvent, window, cx| this.pick_into_folder(pick_serial.clone(), window, cx),
-            )))
-            .child(Button::new("files-pull-dir").small().label("Save folder to PC").on_click(cx.listener(
-                move |this, _: &ClickEvent, window, cx| {
-                    this.save_to_pc(save_serial.clone(), save_dir.clone(), window, cx)
-                },
-            )))
-            .child(Button::new("files-downloads").small().ghost().label("Open PC folder").on_click(
-                cx.listener(|_, _: &ClickEvent, _, cx| cx.open_with_system(&droidiord_core::paths::downloads_dir())),
-            ))
+            .child(
+                Button::new("files-mkdir")
+                    .small()
+                    .icon(IconName::FolderPlus)
+                    .label("New folder")
+                    .disabled(!online)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_modal(new_folder.clone(), window, cx)
+                    })),
+            )
+            .child(
+                Button::new("files-push")
+                    .small()
+                    .icon(IconName::Upload)
+                    .label("Copy files…")
+                    .disabled(!online)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pick_into_folder(pick_serial.clone(), window, cx)
+                    })),
+            )
+            .child(
+                Button::new("files-pull-dir")
+                    .small()
+                    .icon(IconName::Download)
+                    .label("Save folder")
+                    .disabled(!online)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.save_to_pc(save_serial.clone(), save_dir.clone(), window, cx)
+                    })),
+            )
+            .child(
+                Button::new("files-downloads")
+                    .small()
+                    .ghost()
+                    .icon(IconName::ExternalLink)
+                    .label("PC folder")
+                    .tooltip("Open received files folder on this PC")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.open_with_system(&droidiord_core::paths::downloads_dir())
+                    })),
+            )
     }
 
     fn render_file_row(
@@ -502,23 +630,43 @@ impl DroidApp {
     ) -> impl IntoElement + use<> {
         let p = theme::palette(cx);
         let path = files::join(dir, &entry.name);
-        let (name, folder) = match &entry.kind {
-            EntryKind::Dir => (format!("{}/", entry.name), true),
-            EntryKind::Link(target) => (format!("{} → {target}", entry.name), true),
-            EntryKind::File | EntryKind::Other => (entry.name.clone(), false),
+        let (name, folder, row_icon) = match &entry.kind {
+            EntryKind::Dir => (format!("{}/", entry.name), true, IconName::Folder),
+            EntryKind::Link(target) => (format!("{} → {target}", entry.name), true, IconName::Link),
+            EntryKind::File | EntryKind::Other => (entry.name.clone(), false, IconName::File),
         };
         let size = if entry.kind == EntryKind::File { files::human_size(entry.size) } else { String::new() };
         let (open_serial, open_path) = (serial.to_string(), path.clone());
-        let actions = self.render_file_actions(serial, ix, path, folder, entry.kind == EntryKind::Dir, cx);
+        let is_dir = entry.kind == EntryKind::Dir;
+        let actions = self.render_file_actions(serial, ix, path.clone(), is_dir, cx);
+        let weak_ctx = cx.entity().downgrade();
+        let (ctx_serial, ctx_path) = (serial.to_string(), path);
         h_flex()
             .id(ElementId::Name(format!("file-{ix}").into()))
             .w_full()
             .gap_3()
             .px_2()
             .py_1()
+            .items_center()
             .rounded(px(6.0))
-            .hover(move |s| s.bg(alpha(p.text, 0.05)))
-            .child(div().flex_1().min_w_0().truncate().text_sm().when(folder, |el| el.text_color(p.accent)).child(name))
+            .hover(move |s| s.bg(alpha(p.text, 0.06)))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(Icon::new(row_icon).xsmall().text_color(if is_dir { p.accent } else { p.text_dim }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .when(folder, |el| el.text_color(p.accent))
+                            .child(name),
+                    ),
+            )
             .child(div().w(px(80.0)).flex_none().text_right().text_xs().text_color(p.text_dim).child(size))
             .child(div().w(px(120.0)).flex_none().text_xs().text_color(p.text_dim).child(entry.modified.clone()))
             .child(actions)
@@ -526,6 +674,38 @@ impl DroidApp {
                 el.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.open_phone_folder(&open_serial, open_path.clone(), window, cx)
                 }))
+            })
+            .context_menu(move |menu, _, _| {
+                let w_open = weak_ctx.clone();
+                let w_save = weak_ctx.clone();
+                let w_ren = weak_ctx.clone();
+                let w_del = weak_ctx.clone();
+                let (s1, s2, s3, s4) = (ctx_serial.clone(), ctx_serial.clone(), ctx_serial.clone(), ctx_serial.clone());
+                let (p1, p2, p3, p4) = (ctx_path.clone(), ctx_path.clone(), ctx_path.clone(), ctx_path.clone());
+                menu.min_w(px(180.0))
+                    .check_side(Side::Right)
+                    .when(folder, |m| {
+                        m.item(PopupMenuItem::new("Open").icon(IconName::FolderOpen).on_click(move |_, window, cx| {
+                            let _ = w_open.update(cx, |app, cx| app.open_phone_folder(&s1, p1.clone(), window, cx));
+                        }))
+                    })
+                    .when(!is_dir, |m| {
+                        m.item(PopupMenuItem::new("Save to PC").icon(IconName::Download).on_click(
+                            move |_, window, cx| {
+                                let _ = w_save.update(cx, |app, cx| app.save_to_pc(s2.clone(), p2.clone(), window, cx));
+                            },
+                        ))
+                    })
+                    .item(PopupMenuItem::new("Rename").icon(IconName::Pencil).on_click(move |_, window, cx| {
+                        let _ = w_ren.update(cx, |app, cx| {
+                            app.open_modal(Modal::RenamePhoneFile { serial: s3.clone(), path: p3.clone() }, window, cx);
+                        });
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("Delete").icon(IconName::Trash).danger().on_click(move |_, window, cx| {
+                        let _ = w_del
+                            .update(cx, |app, cx| app.delete_phone_file(s4.clone(), p4.clone(), is_dir, window, cx));
+                    }))
             })
     }
 
@@ -535,12 +715,11 @@ impl DroidApp {
         serial: &str,
         ix: usize,
         path: String,
-        folder: bool,
         is_dir: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let button = |id: &str, label: &'static str| {
-            Button::new(ElementId::Name(format!("file-{id}-{ix}").into())).xsmall().ghost().label(label)
+        let button = |id: &str, icon: IconName, tip: &'static str| {
+            Button::new(ElementId::Name(format!("file-{id}-{ix}").into())).xsmall().ghost().icon(icon).tooltip(tip)
         };
         let (save_serial, rename_serial, delete_serial) = (serial.to_string(), serial.to_string(), serial.to_string());
         let (save_path, rename_path) = (path.clone(), path.clone());
@@ -549,19 +728,26 @@ impl DroidApp {
             .flex_none()
             .gap_1()
             .justify_end()
-            .when(!folder, |el| {
-                el.child(button("save", "Save to PC").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.save_to_pc(save_serial.clone(), save_path.clone(), window, cx)
-                })))
+            .when(!is_dir, |el| {
+                el.child(button("save", IconName::Download, "Save to PC").on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.save_to_pc(save_serial.clone(), save_path.clone(), window, cx)
+                    },
+                )))
             })
-            .child(button("rename", "Rename").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                let modal = Modal::RenamePhoneFile { serial: rename_serial.clone(), path: rename_path.clone() };
-                this.open_modal(modal, window, cx)
-            })))
-            .child(button("delete", "Delete").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                this.delete_phone_file(delete_serial.clone(), path.clone(), is_dir, window, cx)
-            })))
+            .child(button("rename", IconName::Pencil, "Rename").on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    let modal = Modal::RenamePhoneFile { serial: rename_serial.clone(), path: rename_path.clone() };
+                    this.open_modal(modal, window, cx)
+                },
+            )))
+            .child(button("delete", IconName::Trash, "Delete").on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.delete_phone_file(delete_serial.clone(), path.clone(), is_dir, window, cx)
+                },
+            )))
     }
 }

@@ -69,6 +69,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: lanes
+      - name: Run gate checks
+        if: github.event_name != 'workflow_run'
+        run: cargo xtask gate
       - name: Build, zip, write the manifest (unsigned)
         run: cargo xtask release --lane "${{ steps.lane.outputs.lane }}"
       - name: Sign (the release key is read here only)
@@ -82,9 +85,9 @@ jobs:
           fi
           out="target/release-out/$LANE"
           manifest="$out/$LANE.json"
-          commit=$(jq -r .commit "$manifest")
-          time=$(jq -r .time "$manifest")
-          for file in $(jq -r '.assets[].file' "$manifest"); do
+          commit=$(jq -r .commit "$manifest" | tr -d '\r')
+          time=$(jq -r .time "$manifest" | tr -d '\r')
+          for file in $(jq -r '.assets[].file' "$manifest" | tr -d '\r'); do
             cargo xtask release-sign "$out/$file" --lane "$LANE" --commit "$commit" --time "$time"
           done
       - name: Publish
@@ -94,18 +97,26 @@ jobs:
           LANE: ${{ steps.lane.outputs.lane }}
         run: |
           out="target/release-out/$LANE"
-          version=$(jq -r .version "$out/$LANE.json")
+          version=$(jq -r .version "$out/$LANE.json" | tr -d '\r')
+          target_args=()
+          if [ "$GH_REPO" = "${{ github.repository }}" ]; then
+            target_args=(--target "${{ github.event.workflow_run.head_sha || github.sha }}")
+          fi
           if [ "$LANE" = stable ]; then
             tag="v$version"
             if [ "${{ github.event_name }}" = push ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
               echo "::error::the tag $GITHUB_REF_NAME is on commit $version: tag that commit v$version"
               exit 1
             fi
-            gh release create "$tag" "$out"/* --target "$GITHUB_SHA" --title "$tag" --latest
+            gh release create "$tag" "$out"/* "${target_args[@]}" --title "$tag" --latest
           else
-            # A rolling lane keeps one release: delete and recreate it.
+            # A rolling lane keeps one release: update assets in place so clients do not hit a gap.
             tag="lane-$LANE"
-            gh release delete "$tag" --yes --cleanup-tag || true
-            gh release create "$tag" "$out"/* --target "${{ github.event.workflow_run.head_sha || github.sha }}" \
-              --title "$LANE lane, $version" --prerelease --latest=false
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" "$out"/* --clobber
+              gh release edit "$tag" --title "$LANE lane, $version" --prerelease --latest=false
+            else
+              gh release create "$tag" "$out"/* "${target_args[@]}" \
+                --title "$LANE lane, $version" --prerelease --latest=false
+            fi
           fi

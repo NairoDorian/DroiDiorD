@@ -44,15 +44,18 @@ pub fn pick(sessions: Vec<MediaSession>) -> Option<MediaSession> {
 pub fn parse(dump: &str) -> Vec<MediaSession> {
     let mut sessions = Vec::new();
     let mut current: Option<MediaSession> = None;
-    let mut in_stack = false;
+    let mut stack_indent: Option<usize> = None;
     for line in dump.lines() {
-        let trimmed = line.trim();
+        let line = line.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
         if trimmed.starts_with("Sessions Stack") {
-            in_stack = true;
+            stack_indent = Some(indent);
             continue;
         }
-        if !in_stack {
-            continue;
+        let Some(base_indent) = stack_indent else { continue };
+        if !trimmed.is_empty() && indent <= base_indent {
+            break;
         }
         // A session header: "<tag> <package>/<tag>/<id> (userId=N)".
         if trimmed.ends_with(')') && trimmed.split_once(" (userId=").is_some_and(|(head, _)| !head.contains('=')) {
@@ -66,7 +69,14 @@ pub fn parse(dump: &str) -> Vec<MediaSession> {
         } else if let Some(v) = trimmed.strip_prefix("active=") {
             s.active = v == "true";
         } else if let Some(v) = trimmed.strip_prefix("state=PlaybackState {state=") {
-            s.state = v.split('(').next().unwrap_or_default().to_string();
+            let raw = v.split(['(', ',', '}']).next().unwrap_or_default().trim();
+            s.state = match raw {
+                "1" => "STOPPED",
+                "2" => "PAUSED",
+                "3" => "PLAYING",
+                other => other,
+            }
+            .to_string();
         } else if let Some(v) = trimmed.strip_prefix("metadata:")
             && let Some((_, desc)) = v.split_once("description=")
         {

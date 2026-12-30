@@ -2,16 +2,18 @@
 //! with nothing installed on the phone. With the optional companion app the notifications also get
 //! their buttons, replies and dismiss.
 
-use super::widgets::{heading, hint};
+use super::widgets::{hint, section_heading};
 use crate::app::{DroidApp, Modal};
 use crate::theme::{self, alpha};
 use droidiord_core::companion::{self, Status as Companion};
 use droidiord_core::logbook::Level;
 use droidiord_core::media::MediaSession;
 use droidiord_core::notifications::PhoneNotification;
-use droidiord_core::quick::{self, QuickState, Toggle};
+use droidiord_core::quick::{self, QuickState, Toggle, VolumeStream};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     ClickEvent, Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -49,12 +51,16 @@ pub struct PhoneFeed {
     pub change_queued: bool,
     /// Shared files are being taken from the phone; `Some(true)`: another share came meanwhile.
     pub taking_shared: Option<bool>,
+    /// Incremented on each read so stale responses are discarded.
+    pub generation: u64,
 }
 
 impl DroidApp {
     pub fn refresh_phone_feed(&mut self, serial: &str, window: &mut Window, cx: &mut Context<Self>) {
         let feed = self.phone_feed.entry(serial.to_string()).or_default();
         feed.fetched = Some(Instant::now());
+        feed.generation = feed.generation.wrapping_add(1);
+        let generation = feed.generation;
         // Ask the companion for the media only where it was seen (or not looked for yet).
         let try_companion = !feed.loaded || feed.companion != Companion::Absent;
         let target = serial.to_string();
@@ -71,6 +77,9 @@ impl DroidApp {
             },
             move |app, ((notifications, companion), media, quick), window, cx| {
                 let feed = app.phone_feed.entry(key.clone()).or_default();
+                if feed.generation != generation {
+                    return;
+                }
                 let mut fresh = Vec::new();
                 let watch = companion == Companion::Active && !feed.watching;
                 feed.companion = companion;
@@ -194,6 +203,7 @@ impl DroidApp {
             state.toggles.retain(|(t, _)| *t != toggle);
             state.toggles.push((toggle, on));
         }
+        cx.notify();
         let target = serial.clone();
         self.run(window, cx, async move { quick::set(&target, toggle, on).await }, move |app, result, window, cx| {
             if let Err(e) = result {
@@ -216,24 +226,38 @@ impl DroidApp {
     /// Installs (or repairs) the companion app and turns on its notification access.
     fn install_companion(&mut self, serial: String, window: &mut Window, cx: &mut Context<Self>) {
         let target = serial.clone();
-        self.run(window, cx, async move { companion::install(&target).await }, move |app, result, window, cx| {
-            match result {
-                Ok(()) => app.success(window, cx, "Companion app installed: reply to and dismiss notifications here."),
-                Err(e) => app.error(window, cx, format!("Companion app: {e}")),
-            }
-            // The system binds its notification listener a moment after access is granted.
-            app.refresh_phone_feed_later(serial, window, cx);
-        });
+        self.run_busy(
+            "companion",
+            window,
+            cx,
+            async move { companion::install(&target).await },
+            move |app, result, window, cx| {
+                match result {
+                    Ok(()) => {
+                        app.success(window, cx, "Companion app installed: reply to and dismiss notifications here.")
+                    }
+                    Err(e) => app.error(window, cx, format!("Companion app: {e}")),
+                }
+                // The system binds its notification listener a moment after access is granted.
+                app.refresh_phone_feed_later(serial, window, cx);
+            },
+        );
     }
 
     fn remove_companion(&mut self, serial: String, window: &mut Window, cx: &mut Context<Self>) {
         let target = serial.clone();
-        self.run(window, cx, async move { companion::uninstall(&target).await }, move |app, result, window, cx| {
-            if let Err(e) = result {
-                app.error(window, cx, format!("Companion app: {e}"));
-            }
-            app.refresh_phone_feed(&serial, window, cx);
-        });
+        self.run_busy(
+            "companion",
+            window,
+            cx,
+            async move { companion::uninstall(&target).await },
+            move |app, result, window, cx| {
+                if let Err(e) = result {
+                    app.error(window, cx, format!("Companion app: {e}"));
+                }
+                app.refresh_phone_feed(&serial, window, cx);
+            },
+        );
     }
 
     /// Runs a companion command on a notification, then re-reads the feed.
@@ -257,6 +281,7 @@ impl DroidApp {
         if let Some(feed) = self.phone_feed.get_mut(&serial) {
             feed.notifications.retain(|n| n.key != key);
         }
+        cx.notify();
         let target = serial.clone();
         self.act_on_notification(serial, "Dismiss", async move { companion::dismiss(&target, &key).await }, window, cx);
     }
@@ -308,11 +333,165 @@ impl DroidApp {
         state.brightness = Some(level);
         state.toggles.retain(|(t, _)| *t != Toggle::AutoBrightness);
         state.toggles.push((Toggle::AutoBrightness, false));
-        self.run(window, cx, async move { quick::set_brightness(&serial, level).await }, |app, result, window, cx| {
-            if let Err(e) = result {
-                app.error(window, cx, format!("Brightness: {e}"));
+        cx.notify();
+        let target = serial.clone();
+        self.run(
+            window,
+            cx,
+            async move { quick::set_brightness(&target, level).await },
+            move |app, result, window, cx| {
+                if let Err(e) = result {
+                    app.error(window, cx, format!("Brightness: {e}"));
+                    app.refresh_phone_feed_later(serial, window, cx);
+                }
+            },
+        );
+    }
+
+    fn set_volume_level(
+        &mut self,
+        serial: String,
+        stream: VolumeStream,
+        level: u32,
+        max: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let level = level.min(max);
+        if let Some(state) = self.phone_feed.get_mut(&serial).and_then(|f| f.quick.as_mut()) {
+            if let Some(entry) = state.volumes.iter_mut().find(|(s, _, _)| *s == stream) {
+                entry.1 = level;
+            } else {
+                state.volumes.push((stream, level, max));
             }
-        });
+            if stream == VolumeStream::Media {
+                state.volume = Some((level, max));
+            }
+        }
+        cx.notify();
+        let target = serial.clone();
+        self.run(
+            window,
+            cx,
+            async move { quick::set_stream_volume(&target, stream, level).await },
+            move |app, result, window, cx| {
+                if let Err(e) = result {
+                    app.error(window, cx, format!("{} volume: {e}", stream.label()));
+                    app.refresh_phone_feed_later(serial, window, cx);
+                }
+            },
+        );
+    }
+
+    fn nudge_volume(
+        &mut self,
+        serial: String,
+        stream: VolumeStream,
+        delta: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((cur, max)) =
+            self.phone_feed.get(&serial).and_then(|f| f.quick.as_ref()).and_then(|q| q.volume_of(stream))
+        else {
+            return;
+        };
+        let next = (cur as i32 + delta).clamp(0, max as i32) as u32;
+        self.set_volume_level(serial, stream, next, max, window, cx);
+    }
+
+    fn toggle_mute_stream(
+        &mut self,
+        serial: String,
+        stream: VolumeStream,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((cur, max)) =
+            self.phone_feed.get(&serial).and_then(|f| f.quick.as_ref()).and_then(|q| q.volume_of(stream))
+        else {
+            return;
+        };
+        let next = if cur > 0 { 0 } else { (max / 2).max(1) };
+        self.set_volume_level(serial, stream, next, max, window, cx);
+    }
+
+    fn render_quick_volumes(
+        &self,
+        serial: &str,
+        state: &QuickState,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let p = theme::palette(cx);
+        let mut rows = Vec::new();
+        for stream in VolumeStream::ALL {
+            let Some((cur, max)) = state.volume_of(stream) else { continue };
+            let pct = if max == 0 { 0.0 } else { (cur as f32 / max as f32 * 100.0).min(100.0) };
+            let icon = match stream {
+                VolumeStream::Media if cur == 0 => IconName::VolumeX,
+                VolumeStream::Media => IconName::Volume2,
+                VolumeStream::Ring => IconName::Phone,
+                VolumeStream::Notification => IconName::Bell,
+                VolumeStream::Alarm => IconName::AlarmClock,
+            };
+            let (s_mute, s_down, s_up) = (serial.to_string(), serial.to_string(), serial.to_string());
+            let label_el = if stream == VolumeStream::Media {
+                Button::new(ElementId::Name(format!("vol-mute-{stream:?}").into()))
+                    .xsmall()
+                    .ghost()
+                    .icon(icon)
+                    .tooltip(if cur == 0 { "Unmute media" } else { "Mute media" })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.toggle_mute_stream(s_mute.clone(), stream, window, cx)
+                    }))
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(icon).xsmall().text_color(p.text_dim))
+                    .into_any_element()
+            };
+            rows.push(
+                v_flex()
+                    .gap(px(2.0))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(label_el)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(p.text_dim)
+                                    .child(format!("{} {cur}/{max}", stream.label())),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(format!("vol-down-{stream:?}").into()))
+                                    .xsmall()
+                                    .icon(IconName::Minus)
+                                    .tooltip("Quieter")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        this.nudge_volume(s_down.clone(), stream, -1, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(format!("vol-up-{stream:?}").into()))
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .tooltip("Louder")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        this.nudge_volume(s_up.clone(), stream, 1, window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(Progress::new(ElementId::Name(format!("vol-bar-{stream:?}").into())).value(pct)),
+            );
+        }
+        (!rows.is_empty()).then(|| v_flex().gap_1p5().children(rows))
     }
 
     /// The Quick settings card's body; nothing until the first read.
@@ -338,20 +517,38 @@ impl DroidApp {
             );
         }
         let brightness = state.brightness.map(|level| {
+            let pct = (level * 100 / 255).min(100);
             let (down, up) = (serial.to_string(), serial.to_string());
-            h_flex()
+            v_flex()
                 .gap_1()
                 .child(
-                    div().flex_1().text_xs().text_color(p.text_dim).child(format!("Brightness {}%", level * 100 / 255)),
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(Icon::new(IconName::Sun).xsmall().text_color(theme::amber()))
+                        .child(div().flex_1().text_xs().text_color(p.text_dim).child(format!("Brightness {pct}%")))
+                        .child(Button::new("qs-dim").xsmall().icon(IconName::Minus).tooltip("Dimmer").on_click(
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.nudge_brightness(down.clone(), -25, window, cx)
+                            }),
+                        ))
+                        .child(Button::new("qs-bright").xsmall().icon(IconName::Plus).tooltip("Brighter").on_click(
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.nudge_brightness(up.clone(), 25, window, cx)
+                            }),
+                        )),
                 )
-                .child(Button::new("qs-dim").xsmall().label("−").on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| this.nudge_brightness(down.clone(), -25, window, cx),
-                )))
-                .child(Button::new("qs-bright").xsmall().label("+").on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| this.nudge_brightness(up.clone(), 25, window, cx),
-                )))
+                .child(Progress::new("qs-brightness-bar").value(pct as f32))
         });
-        Some(v_flex().gap_2().child(heading(&p, "Quick settings")).child(toggles).children(brightness))
+        let volumes = self.render_quick_volumes(serial, state, cx);
+        Some(
+            v_flex()
+                .gap_2()
+                .child(section_heading(&p, IconName::SlidersVertical, "Quick settings"))
+                .child(toggles)
+                .children(brightness)
+                .children(volumes),
+        )
     }
 
     /// Re-reads the feed of the selected device when the last read is old (on every tab, so new
@@ -410,11 +607,20 @@ impl DroidApp {
         let list = feed.map(|f| f.notifications.as_slice()).unwrap_or_default();
         let refresh_serial = serial.to_string();
         let mut column = v_flex().gap_1().child(
-            h_flex().justify_between().child(heading(&p, format!("Notifications ({})", list.len()))).child(
-                Button::new("feed-refresh").xsmall().ghost().label("Refresh").on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| this.refresh_phone_feed(&refresh_serial, window, cx),
-                )),
-            ),
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(section_heading(&p, IconName::Bell, format!("Notifications ({})", list.len())))
+                .child(
+                    Button::new("feed-refresh")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::RefreshCw)
+                        .tooltip("Refresh notifications")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.refresh_phone_feed(&refresh_serial, window, cx)
+                        })),
+                ),
         );
         for (ix, n) in list.iter().take(SHOWN).enumerate() {
             column = column.child(self.render_notification(serial, ix, n, cx));
@@ -444,16 +650,19 @@ impl DroidApp {
         let (note, button) = match state {
             Companion::Absent => (
                 Some("Reply, press buttons and dismiss from here with the small companion app.".to_string()),
-                Button::new("companion-install").xsmall().label("Install companion"),
+                Button::new("companion-install").xsmall().icon(IconName::Download).label("Install companion"),
             ),
-            Companion::Broken(e) => {
-                (Some(format!("Companion app: {e}")), Button::new("companion-repair").xsmall().label("Repair"))
+            Companion::Broken(e) => (
+                Some(format!("Companion app: {e}")),
+                Button::new("companion-repair").xsmall().icon(IconName::Wrench).label("Repair"),
+            ),
+            Companion::Active => {
+                (None, Button::new("companion-remove").xsmall().ghost().icon(IconName::Trash).label("Remove companion"))
             }
-            Companion::Active => (None, Button::new("companion-remove").xsmall().ghost().label("Remove companion")),
         };
         let remove = *state == Companion::Active;
         h_flex().gap_2().pt_1().child(div().flex_1().min_w_0().children(note.map(|n| hint(&p, n)))).child(
-            button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            button.loading(self.is_busy("companion")).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 if remove {
                     this.remove_companion(serial.clone(), window, cx);
                 } else {
@@ -475,8 +684,11 @@ impl DroidApp {
             let (serial, key, reply) = (serial.to_string(), n.key.clone(), action.reply);
             let label = if reply { format!("{}…", action.title) } else { action.title.clone() };
             row = row.child(
-                Button::new(ElementId::Name(format!("na-{}-{index}", n.key).into())).xsmall().label(label).on_click(
-                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                Button::new(ElementId::Name(format!("na-{}-{index}", n.key).into()))
+                    .xsmall()
+                    .when(reply, |b| b.icon(IconName::MessageSquare))
+                    .label(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation(); // the row behind opens the app
                         if reply {
                             this.open_modal(
@@ -487,8 +699,7 @@ impl DroidApp {
                         } else {
                             this.press_notification_action(serial.clone(), key.clone(), index, window, cx);
                         }
-                    }),
-                ),
+                    })),
             );
         }
         if !n.ongoing {
@@ -497,6 +708,7 @@ impl DroidApp {
                 Button::new(ElementId::Name(format!("nd-{}", n.key).into()))
                     .xsmall()
                     .ghost()
+                    .icon(IconName::X)
                     .label("Dismiss")
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
@@ -517,7 +729,12 @@ impl DroidApp {
         let p = theme::palette(cx);
         let label = self.app_label(serial, &n.package);
         let launchable =
-            self.device_apps.get(serial).is_some_and(|apps| apps.iter().any(|a| a.package_name == n.package));
+            self.device_apps.get(serial).is_some_and(|apps| apps.iter().any(|a| a.package_name == n.package))
+                || self
+                    .caps
+                    .get(serial)
+                    .and_then(|c| c.apps.as_ref())
+                    .is_some_and(|apps| apps.iter().any(|a| a.package_name == n.package));
         let title = if n.title.is_empty() { label.clone() } else { n.title.clone() };
         let when = n
             .when_ms

@@ -87,8 +87,12 @@ pub fn check_download(
     signature: Option<&str>,
     asset: &Asset,
     manifest: &Manifest,
+    expected_lane: &str,
     keys: &[&str],
 ) -> Result<()> {
+    if manifest.lane != expected_lane {
+        return Err(Error::Untrusted(format!("the manifest is for the {} lane, not {expected_lane}", manifest.lane)));
+    }
     if bytes.len() as u64 != asset.size {
         return Err(Error::Untrusted(format!("expected {} bytes, got {}", asset.size, bytes.len())));
     }
@@ -105,8 +109,8 @@ pub fn check_download(
     if facts.file != asset.file {
         return Err(Error::Untrusted(format!("the signature is for {}, not {}", facts.file, asset.file)));
     }
-    if facts.lane != manifest.lane {
-        return Err(Error::Untrusted(format!("the signature is for the {} lane", facts.lane)));
+    if facts.lane != expected_lane {
+        return Err(Error::Untrusted(format!("the signature is for the {} lane, not {expected_lane}", facts.lane)));
     }
     if !facts.commit.eq_ignore_ascii_case(&manifest.commit) || facts.time != manifest.time {
         return Err(Error::Untrusted("the signature is for another build".into()));
@@ -149,16 +153,19 @@ mod tests {
         let bytes = b"release archive bytes";
         let (manifest, asset) = manifest_for(bytes);
         let (key, signature) = signed(bytes, &trusted_comment("droidiord.zip", "dev", "abcdef1", 42));
-        check_download(bytes, Some(&signature), &asset, &manifest, &[&key]).unwrap();
+        check_download(bytes, Some(&signature), &asset, &manifest, "dev", &[&key]).unwrap();
     }
 
     #[test]
-    fn a_signature_for_another_lane_is_refused() {
+    fn a_signature_or_manifest_for_another_lane_is_refused() {
         let bytes = b"release archive bytes";
         let (manifest, asset) = manifest_for(bytes);
         let (key, signature) = signed(bytes, &trusted_comment("droidiord.zip", "stable", "abcdef1", 42));
-        let err = check_download(bytes, Some(&signature), &asset, &manifest, &[&key]).unwrap_err();
+        let err = check_download(bytes, Some(&signature), &asset, &manifest, "dev", &[&key]).unwrap_err();
         assert!(err.to_string().contains("stable lane"));
+        let (key, dev_sig) = signed(bytes, &trusted_comment("droidiord.zip", "dev", "abcdef1", 42));
+        let err = check_download(bytes, Some(&dev_sig), &asset, &manifest, "stable", &[&key]).unwrap_err();
+        assert!(err.to_string().contains("not stable"));
     }
 
     #[test]
@@ -167,7 +174,7 @@ mod tests {
         let (manifest, asset) = manifest_for(bytes);
         let (key, signature) = signed(bytes, &trusted_comment("droidiord.zip", "dev", "abcdef1", 42));
         let tampered = b"release archive bytez";
-        assert!(check_download(tampered, Some(&signature), &asset, &manifest, &[&key]).is_err());
+        assert!(check_download(tampered, Some(&signature), &asset, &manifest, "dev", &[&key]).is_err());
     }
 
     #[test]
@@ -176,7 +183,7 @@ mod tests {
         let (manifest, asset) = manifest_for(bytes);
         let (_, signature) = signed(bytes, &trusted_comment("droidiord.zip", "dev", "abcdef1", 42));
         let (other_key, _) = signed(bytes, "x");
-        assert!(check_download(bytes, Some(&signature), &asset, &manifest, &[&other_key]).is_err());
+        assert!(check_download(bytes, Some(&signature), &asset, &manifest, "dev", &[&other_key]).is_err());
     }
 
     #[test]
@@ -184,7 +191,7 @@ mod tests {
         let bytes = b"abc";
         let (manifest, asset) = manifest_for(bytes);
         if !unsigned_allowed() {
-            assert!(check_download(bytes, None, &asset, &manifest, &[]).is_err());
+            assert!(check_download(bytes, None, &asset, &manifest, "dev", &[]).is_err());
         }
     }
 

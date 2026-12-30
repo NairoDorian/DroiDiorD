@@ -1,16 +1,18 @@
 //! Left column: devices, wireless pairing, device profile, telemetry, clipboard.
 
-use super::widgets::{self, card, chip, heading, hint, picker, select};
+use super::widgets::{self, battery_icon, card, chip, hint, picker, section_heading, select, status_dot};
 use crate::app::{DroidApp, WirelessTab};
 use crate::theme::{self, alpha};
 use droidiord_core::presets::DeviceOverrides;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Side, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Bounds, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Bounds, ClickEvent, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
 };
 use std::sync::Arc;
@@ -55,21 +57,134 @@ impl DroidApp {
             }
             let select_serial = serial.clone();
             let toggle_serial = serial.clone();
+            let ctx_serial = serial.clone();
+            let emulator = device.serial.starts_with("emulator-");
+            let wireless = device.is_wireless();
+            let weak_ctx = cx.entity().downgrade();
             list = list.child(
                 h_flex()
                     .id(gpui_kit::ElementId::Name(format!("device-{serial}").into()))
                     .gap_2()
                     .p_2()
+                    .pl_2p5()
+                    .relative()
+                    .overflow_hidden()
                     .rounded(px(10.0))
                     .cursor_pointer()
                     .border_1()
-                    .border_color(if selected { p.accent } else { p.border })
-                    .bg(if selected { p.surface2 } else { p.surface })
-                    .hover(|s| s.bg(p.surface2))
+                    .border_color(if selected { alpha(p.accent, 0.7) } else { p.border })
+                    .bg(if selected { alpha(p.accent, 0.10) } else { p.surface })
+                    .hover(|s| s.bg(if selected { alpha(p.accent, 0.15) } else { p.surface2 }))
+                    .when(selected, |el| el.child(div().absolute().left_0().top_0().bottom_0().w(px(3.0)).bg(p.accent)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.select_device(Some(select_serial.clone()), window, cx);
                         cx.notify();
                     }))
+                    .context_menu(move |menu, _, _| {
+                        let w_mirror = weak_ctx.clone();
+                        let w_inapp = weak_ctx.clone();
+                        let w_desk = weak_ctx.clone();
+                        let w_shot = weak_ctx.clone();
+                        let w_send = weak_ctx.clone();
+                        let w_copy = weak_ctx.clone();
+                        let w_rm = weak_ctx.clone();
+                        let (s1, s2, s3, s4, s5, s6, s7) = (
+                            ctx_serial.clone(),
+                            ctx_serial.clone(),
+                            ctx_serial.clone(),
+                            ctx_serial.clone(),
+                            ctx_serial.clone(),
+                            ctx_serial.clone(),
+                            ctx_serial.clone(),
+                        );
+                        menu.min_w(px(210.0))
+                            .check_side(Side::Right)
+                            .item(
+                                PopupMenuItem::new(if running { "Stop mirroring" } else { "Start mirroring" })
+                                    .icon(if running { IconName::Square } else { IconName::Play })
+                                    .disabled(!ready && !running)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = w_mirror.update(cx, |app, cx| {
+                                            if app.running.contains(&s1) {
+                                                app.stop_mirror(&s1, window, cx);
+                                            } else {
+                                                app.select_device(Some(s1.clone()), window, cx);
+                                                app.start_mirror(&s1, window, cx);
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Mirror in app window")
+                                    .icon(IconName::AppWindow)
+                                    .disabled(!ready)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = w_inapp.update(cx, |app, cx| {
+                                            app.select_device(Some(s2.clone()), window, cx);
+                                            app.open_screen_in_app(window, cx);
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Open desktop mode")
+                                    .icon(IconName::LayoutDashboard)
+                                    .disabled(!ready)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = w_desk.update(cx, |app, cx| {
+                                            app.select_device(Some(s3.clone()), window, cx);
+                                            app.set_desktop_mode(true, window, cx);
+                                        });
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Take screenshot").icon(IconName::Camera).disabled(!ready).on_click(
+                                    move |_, window, cx| {
+                                        let _ = w_shot.update(cx, |app, cx| app.screenshot(s4.clone(), window, cx));
+                                    },
+                                ),
+                            )
+                            .item(PopupMenuItem::new("Send files…").icon(IconName::Upload).disabled(!ready).on_click(
+                                move |_, window, cx| {
+                                    let _ = w_send
+                                        .update(cx, |app, cx| app.pick_and_send_files(vec![s5.clone()], window, cx));
+                                },
+                            ))
+                            .item(PopupMenuItem::new("Copy serial").icon(IconName::Copy).on_click(
+                                move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(s6.clone()));
+                                    let _ = w_copy.update(cx, |app, cx| app.success(window, cx, "Serial copied."));
+                                },
+                            ))
+                            .when(emulator || wireless, |m| {
+                                m.separator().item(
+                                    PopupMenuItem::new(if emulator { "Shut down emulator" } else { "Disconnect" })
+                                        .icon(if emulator { IconName::Power } else { IconName::Unplug })
+                                        .danger()
+                                        .on_click(move |_, window, cx| {
+                                            let address = s7.clone();
+                                            let _ = w_rm.update(cx, |app, cx| {
+                                                if emulator {
+                                                    app.shut_down_emulator(address, window, cx);
+                                                } else {
+                                                    app.run(
+                                                        window,
+                                                        cx,
+                                                        async move { droidiord_core::adb::disconnect(&address).await },
+                                                        |app, result, window, cx| match result {
+                                                            Ok(_) => app.refresh_devices(window, cx),
+                                                            Err(e) => {
+                                                                app.error(window, cx, format!("Disconnect failed: {e}"))
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        }),
+                                )
+                            })
+                    })
                     .child(match (device.is_on_this_pc(), device.is_wireless()) {
                         (true, _) => chip(theme::purple(), "PC"),
                         (false, true) => chip(theme::emerald(), "Wi-Fi"),
@@ -80,11 +195,17 @@ impl DroidApp {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .truncate()
-                                    .child(self.device_label(&serial)),
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when(running, |el| el.child(status_dot(theme::emerald(), 6.0)))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .truncate()
+                                            .child(self.device_label(&serial)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -98,9 +219,16 @@ impl DroidApp {
                     .child(
                         Button::new(gpui_kit::ElementId::Name(format!("mirror-{serial}").into()))
                             .xsmall()
-                            .map(|b| if running { b.danger().label("Stop") } else { b.primary().label("Mirror") })
+                            .map(|b| {
+                                if running {
+                                    b.danger().icon(IconName::Square).tooltip("Stop mirroring")
+                                } else {
+                                    b.primary().icon(IconName::Play).tooltip("Start mirroring")
+                                }
+                            })
                             .disabled(!ready && !running)
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
                                 let serial = toggle_serial.clone();
                                 if this.running.contains(&serial) {
                                     this.stop_mirror(&serial, window, cx);
@@ -116,32 +244,42 @@ impl DroidApp {
 
         card(&p)
             .child(
-                h_flex().justify_between().child(heading(&p, format!("Devices ({})", self.devices.len()))).child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            Button::new("wireless-toggle")
-                                .xsmall()
-                                .ghost()
-                                .label(if self.wireless_open { "Close Wi-Fi" } else { "Wi-Fi" })
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.wireless_open = !this.wireless_open;
-                                    this.wireless_error = None;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("devices-refresh")
-                                .xsmall()
-                                .ghost()
-                                .label("Refresh")
-                                .loading(self.is_busy("devices"))
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.refresh_devices(window, cx);
-                                    this.find_local_targets(window, cx);
-                                })),
-                        ),
-                ),
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(section_heading(&p, IconName::Smartphone, format!("Devices ({})", self.devices.len())))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("wireless-toggle")
+                                    .xsmall()
+                                    .ghost()
+                                    .toggled(self.wireless_open)
+                                    .icon(IconName::Wifi)
+                                    .label("Wi-Fi")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        if this.wireless_open {
+                                            this.cancel_qr();
+                                        }
+                                        this.wireless_open = !this.wireless_open;
+                                        this.wireless_error = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("devices-refresh")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip("Refresh devices")
+                                    .loading(self.is_busy("devices"))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.refresh_devices(window, cx);
+                                        this.find_local_targets(window, cx);
+                                    })),
+                            ),
+                    ),
             )
             .child(list)
             .child(self.render_local_targets(cx))
@@ -158,9 +296,10 @@ impl DroidApp {
             Button::new(gpui_kit::ElementId::Name(format!("close-{serial}").into()))
                 .xsmall()
                 .ghost()
-                .label("✕")
+                .icon(if emulator { IconName::Power } else { IconName::X })
                 .tooltip(if emulator { "Shut down this emulator" } else { "Disconnect" })
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
                     let address = serial.clone();
                     if emulator {
                         return this.shut_down_emulator(address, window, cx);
@@ -258,6 +397,9 @@ impl DroidApp {
                     .map(|b| if active { b.primary() } else { b.ghost() })
                     .label(tab.label())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.wireless_tab == WirelessTab::Qr && tab != WirelessTab::Qr {
+                            this.cancel_qr();
+                        }
                         this.wireless_tab = tab;
                         this.wireless_error = None;
                         cx.notify();
@@ -349,10 +491,12 @@ impl DroidApp {
                             )
                             .child(
                                 Button::new(gpui_kit::ElementId::Name(
-                                    format!("connect-{}-{}", found.ip, found.port).into(),
+                                    format!("connect-{}-{}-{}", found.kind, found.ip, found.port).into(),
                                 ))
                                 .xsmall()
                                 .label("Connect")
+                                .loading(busy)
+                                .disabled(busy)
                                 .on_click(cx.listener(
                                     move |this, _: &ClickEvent, window, cx| {
                                         this.connect_discovered(ip.clone(), port, window, cx)
@@ -403,7 +547,7 @@ impl DroidApp {
         };
 
         card(&p)
-            .child(heading(&p, "Wireless"))
+            .child(section_heading(&p, IconName::Wifi, "Wireless"))
             .child(tabs)
             .when_some(self.wireless_error.clone(), |el, error| {
                 el.child(
@@ -437,7 +581,7 @@ impl DroidApp {
         .flatten()
         .collect();
 
-        let mut preset_options = vec![("None (use the current settings)".to_string(), String::new())];
+        let mut preset_options = vec![("None (current)".to_string(), String::new())];
         preset_options.extend(self.presets.iter().map(|p| (p.name.clone(), p.id.clone())));
         let set_default = picker(cx, |app, id, _, cx| {
             app.update_profile(cx, |p| p.default_preset_id = (!id.is_empty()).then_some(id))
@@ -517,18 +661,20 @@ impl DroidApp {
             });
 
         card(&p)
-            .child(h_flex().justify_between().child(heading(&p, "Device profile")).child(hint(&p, serial.clone())))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(section_heading(&p, IconName::SlidersHorizontal, "Device profile"))
+                    .child(hint(&p, serial.clone())),
+            )
             .child(v_flex().gap_1().child(hint(&p, "Nickname")).child(Input::new(&self.inputs.alias).small()))
-            .child(widgets::row(
-                &p,
-                "Default preset",
-                select(
-                    "profile-preset",
-                    preset_options,
-                    profile.default_preset_id.as_deref().unwrap_or(""),
-                    set_default,
-                ),
-            ))
+            .child(v_flex().gap_1().child(hint(&p, "Default preset")).child(select(
+                "profile-preset",
+                preset_options,
+                profile.default_preset_id.as_deref().unwrap_or(""),
+                set_default,
+            )))
             .child(
                 Switch::new("auto-launch")
                     .label("Mirror automatically when connected")
@@ -560,27 +706,104 @@ impl DroidApp {
         let p = theme::palette(cx);
         let Some(serial) = self.selected.clone() else { return div().into_any_element() };
         let Some(t) = self.telemetry.get(&serial) else {
-            return card(&p).child(heading(&p, "Device")).child(hint(&p, "Reading the device…")).into_any_element();
+            return card(&p)
+                .child(section_heading(&p, IconName::Cpu, "Device"))
+                .child(hint(&p, "Reading the device…"))
+                .into_any_element();
         };
         let battery = t.battery_level.map(|level| {
+            let charging = t.is_charging == Some(true);
             let color = if level > 20 { theme::emerald() } else { theme::rose() };
-            chip(color, format!("Battery {level}%{}", if t.is_charging == Some(true) { " ⚡" } else { "" }))
+            h_flex()
+                .flex_none()
+                .gap_1()
+                .items_center()
+                .px_2()
+                .py(px(1.0))
+                .rounded(px(999.0))
+                .text_xs()
+                .bg(alpha(color, 0.16))
+                .text_color(color)
+                .child(Icon::new(battery_icon(level, charging)).xsmall())
+                .child(format!("{level}%"))
         });
         card(&p)
-            .child(h_flex().justify_between().child(heading(&p, "Device")).child(
-                Button::new("telemetry-refresh").xsmall().ghost().label("Refresh").on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| {
-                        this.refresh_telemetry(&serial, window, cx);
-                    },
-                )),
-            ))
+            .child(
+                h_flex().justify_between().items_center().child(section_heading(&p, IconName::Cpu, "Device")).child(
+                    Button::new("telemetry-refresh")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::RefreshCw)
+                        .tooltip("Refresh telemetry")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.refresh_telemetry(&serial, window, cx);
+                        })),
+                ),
+            )
             .child(
                 h_flex()
                     .gap_1()
                     .flex_wrap()
                     .children(battery)
-                    .children(t.battery_temp.map(|temp| chip(p.text_dim, format!("{temp:.1} °C")))),
+                    .children(t.battery_temp.map(|temp| {
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .items_center()
+                            .px_2()
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .text_xs()
+                            .bg(alpha(p.text_dim, 0.14))
+                            .text_color(p.text_dim)
+                            .child(Icon::new(IconName::Thermometer).xsmall())
+                            .child(format!("{temp:.1} °C"))
+                    }))
+                    .children(t.battery_plugged.as_ref().map(|plug| {
+                        let charging = t.is_charging == Some(true);
+                        let icon = if charging { IconName::Zap } else { IconName::Plug };
+                        let color = if charging { theme::sky() } else { p.text_dim };
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .items_center()
+                            .px_2()
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .text_xs()
+                            .bg(alpha(color, 0.14))
+                            .text_color(color)
+                            .child(Icon::new(icon).xsmall())
+                            .child(plug.clone())
+                    }))
+                    .children(t.battery_voltage_mv.map(|mv| {
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .px_2()
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .text_xs()
+                            .bg(alpha(p.text_dim, 0.14))
+                            .text_color(p.text_dim)
+                            .child(format!("{:.2} V", mv as f32 / 1000.0))
+                    }))
+                    .children(t.battery_health.as_ref().map(|health| {
+                        let good = health == "Good";
+                        let color = if good { theme::emerald() } else { theme::amber() };
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .px_2()
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .text_xs()
+                            .bg(alpha(color, 0.14))
+                            .text_color(color)
+                            .child(health.clone())
+                    })),
             )
+            .children(t.battery_technology.as_ref().map(|tech| hint(&p, format!("Battery: {tech}"))))
             .children(
                 t.android_version
                     .as_ref()
@@ -594,12 +817,13 @@ impl DroidApp {
     fn render_clipboard(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = theme::palette(cx);
         let busy = self.is_busy("clipboard");
-        card(&p).child(heading(&p, "Clipboard")).child(
+        card(&p).child(section_heading(&p, IconName::Clipboard, "Clipboard")).child(
             h_flex()
                 .gap_2()
                 .child(
                     Button::new("clip-pull")
                         .small()
+                        .icon(IconName::Download)
                         .label("Phone → PC")
                         .disabled(busy)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.pull_clipboard(window, cx))),
@@ -607,6 +831,7 @@ impl DroidApp {
                 .child(
                     Button::new("clip-push")
                         .small()
+                        .icon(IconName::Upload)
                         .label("PC → Phone")
                         .disabled(busy)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.push_clipboard(window, cx))),

@@ -530,3 +530,39 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 - Checked on the SDK emulator (debug build): ✕ shut `droid_test_35` down cleanly, the list then
   offered it with Start, Start booted it headless (about 50 s on this busy machine), the offer
   disappeared, and "Mirror in app window" showed its home screen. No warnings in the session log.
+
+## Progress 2026-12-30 (reference-driven features, live visual QA, README showcase)
+- **Per-stream volume controls** (`droidiord_core::quick::VolumeStream`, `ui/feed.rs`): Media (with mute
+  toggle), Ring, Notification, and Alarm sliders/buttons in both the Desktop side panel and the Desktop
+  Mode Control Center. Verified live on the Android 15 emulator (`Media 5/15`, `Ring 5/7`,
+  `Notification 5/7`, `Alarm 6/7`).
+- **Rich battery telemetry** (`droidiord_core::device::DeviceTelemetry`, `ui/sidebar.rs`): parses voltage
+  (with µV normalization), health, technology, and plug state (`AC`/`USB`/`Wireless`/`Battery`).
+- **Connection & Environment Doctor + Platform-Tools policy** (`droidiord_core::system`, `main.rs`
+  `--doctor`, `ui/settings.rs` **Run Doctor**, `ui/palette.rs`): checks `scrcpy` (3.3.4 floor), `adb` &
+  Platform Tools (36.0.2 floor, 36.0.1 blocked for Windows push/pull truncation), `127.0.0.1:5037`, data
+  folder writability, and connected devices without killing the shared `adb` server. Auto-runs once on
+  opening Settings.
+- **Desktop Mode quarter-snapping, keyboard snaps & instant captures** (`ui/deskmode.rs`, `app.rs`,
+  `phone_window.rs`, `dex.rs`, `ui/desktop.rs`, `ui/apps.rs`): added corner quarter-snapping
+  (`TopLeft`/`TopRight`/`BottomLeft`/`BottomRight`), `Alt+Shift+Arrow` snap shortcuts, zero-overhead
+  `PhoneWindow::save_screenshot_async` (reads `RenderImage::as_bytes(0)` only on click), `Rotate` /
+  `Notifications` / `Reset video` buttons in `PhoneWindow`, and per-window recording
+  (`DexLaunch::record_file` -> `--record=<path>`, "Record in window").
+- **Real bugs found & fixed during live Android 15 emulator GUI screenshot QA**:
+  - `main.rs` registered `gpui_kit::assets::Assets` (106 default icons) instead of `AllAssets`, leaving
+    dozens of Lucide icons blank app-wide — switched to `AllAssets`.
+  - `ui/deskmode.rs` called `.hover(...)` on a `Button` (`close`), which panicked on opening any Desktop
+    Mode pane (`hover style already set` in `gpui-pre 0.3.16`) — wrapped in a plain `div().hover(...)`.
+  - `ui/desktop.rs` folder icon 2×2 mini-grid wrapped vertically over the folder label (`icon/2 - 5`
+    exceeded inner box width by 2 px) — changed to `(icon - 16.0) / 2.0` centered with `overflow_hidden`.
+  - `ui/sidebar.rs` `Default preset` dropdown overflowed the Device Profile card — stacked vertically
+    with `"None (current)"`.
+  - `ui/desktop.rs` desktop toolbar clipped `Wallpaper`/side-panel toggle at `1360x820` — tightened to
+    compact `xsmall` + `flex_wrap()`.
+  - `app.rs` `load_tab_data` now auto-loads installed apps on first visit to the Apps tab.
+- **README & showcase**: captured and visually inspected 11 real PNG screenshots in `docs/screenshots/`
+  (Desktop Mode with live Android 15 Settings + home screen side by side, Control Center, Start Menu,
+  Desktop tab, Mirror workspace, Command Palette, Apps Manager, Files browser, Device Wall, Settings
+  themes, Diagnostics Doctor) and rewrote `README.md` with comparison matrix, 3-tier architecture,
+  shortcuts, and CLI docs.

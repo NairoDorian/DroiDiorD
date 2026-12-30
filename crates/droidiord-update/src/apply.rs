@@ -102,7 +102,10 @@ impl Outcome {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(path, serde_json::to_vec_pretty(self).unwrap_or_default());
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default()).is_ok() {
+            let _ = retry_fs(|| std::fs::rename(&tmp, path));
+        }
     }
 
     /// Read and delete the outcome file.
@@ -111,6 +114,24 @@ impl Outcome {
         let _ = std::fs::remove_file(path);
         serde_json::from_str(&json).ok()
     }
+}
+
+/// Retries a filesystem operation briefly on Windows to ride out transient antivirus or handle locks.
+fn retry_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let attempts = if cfg!(windows) { 10 } else { 1 };
+    let mut last = None;
+    for i in 0..attempts {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                last = Some(e);
+                if i + 1 < attempts {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(last.expect("at least one attempt"))
 }
 
 /// Files `swap_in` replaced or added, to undo it.
@@ -145,31 +166,36 @@ fn staged_files(staged: &Path) -> Result<Vec<PathBuf>> {
 /// Copy the staged files into `install`, moving each file they replace to
 /// `install/.previous/` first.
 pub fn swap_in(staged: &Path, install: &Path) -> Result<SwapRecord> {
+    let exe_name = brand::exe_file();
+    if !staged.join(&exe_name).is_file() {
+        return Err(Error::Other(format!("the staged update is missing {exe_name}")));
+    }
     let previous = install.join(PREVIOUS_DIR);
     let _ = std::fs::remove_dir_all(&previous);
     let mut record = SwapRecord::default();
-    for relative in staged_files(staged)? {
-        let target = install.join(&relative);
-        if target.exists() {
-            let aside = previous.join(&relative);
-            if let Some(parent) = aside.parent() {
+    let result = (|| -> std::io::Result<()> {
+        for relative in staged_files(staged).map_err(|e| std::io::Error::other(e.to_string()))? {
+            let target = install.join(&relative);
+            if target.exists() {
+                let aside = previous.join(&relative);
+                if let Some(parent) = aside.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                retry_fs(|| std::fs::rename(&target, &aside))?;
+                record.moved_aside.push(relative.clone());
+            } else {
+                record.added.push(relative.clone());
+            }
+            if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            if let Err(e) = std::fs::rename(&target, &aside) {
-                roll_back(install, &record);
-                return Err(e.into());
-            }
-            record.moved_aside.push(relative.clone());
-        } else {
-            record.added.push(relative.clone());
+            retry_fs(|| std::fs::copy(staged.join(&relative), &target))?;
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if let Err(e) = std::fs::copy(staged.join(&relative), &target) {
-            roll_back(install, &record);
-            return Err(e.into());
-        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        roll_back(install, &record);
+        return Err(e.into());
     }
     Ok(record)
 }
@@ -177,12 +203,12 @@ pub fn swap_in(staged: &Path, install: &Path) -> Result<SwapRecord> {
 /// Undo [`swap_in`]: remove added files, bring replaced ones back.
 pub fn roll_back(install: &Path, record: &SwapRecord) {
     for relative in &record.added {
-        let _ = std::fs::remove_file(install.join(relative));
+        let _ = retry_fs(|| std::fs::remove_file(install.join(relative)));
     }
     for relative in &record.moved_aside {
         let target = install.join(relative);
-        let _ = std::fs::remove_file(&target);
-        let _ = std::fs::rename(install.join(PREVIOUS_DIR).join(relative), &target);
+        let _ = retry_fs(|| std::fs::remove_file(&target));
+        let _ = retry_fs(|| std::fs::rename(install.join(PREVIOUS_DIR).join(relative), &target));
     }
 }
 
@@ -201,7 +227,7 @@ fn start_and_watch(exe: &Path, args: &[String], watch: Duration) -> Result<bool>
 }
 
 /// Run the helper: wait, swap, start, watch, roll back on failure. Never
-/// panics; the outcome is written either way.
+/// panics; failure outcomes are written atomically before relaunching.
 pub fn run(plan: &ApplyPlan) -> Outcome {
     let now = || chrono::Utc::now().timestamp();
     let outcome = |ok: bool, message: String| {
@@ -218,18 +244,28 @@ pub fn run(plan: &ApplyPlan) -> Outcome {
     // Windows may hold the exe for a moment after the process ends.
     std::thread::sleep(Duration::from_millis(300));
 
+    let exe = plan.install.join(brand::exe_file());
+    let rollback_args: Vec<String> = plan.relaunch_args.iter().filter(|a| a.as_str() != "--updated").cloned().collect();
     let record = match swap_in(&plan.staged, &plan.install) {
         Ok(record) => record,
-        Err(e) => return outcome(false, format!("The update was not applied: {e}")),
+        Err(e) => {
+            let out = outcome(false, format!("The update was not applied: {e}"));
+            let _ = spawn_detached(&exe, &rollback_args);
+            return out;
+        }
     };
 
-    let exe = plan.install.join(brand::exe_file());
-    match start_and_watch(&exe, &plan.relaunch_args, START_WATCH) {
-        Ok(true) => outcome(true, format!("{} was updated.", brand::NAME)),
+    let mut launch_args = rollback_args.clone();
+    launch_args.push("--updated".into());
+    match start_and_watch(&exe, &launch_args, START_WATCH) {
+        // The freshly updated app already shows its own confirmation via `--updated`;
+        // writing a delayed `last-update.json` after 15 s would show a stale toast on a future restart.
+        Ok(true) => Outcome { ok: true, message: format!("{} was updated.", brand::NAME), at: now() },
         Ok(false) | Err(_) => {
             roll_back(&plan.install, &record);
-            let _ = spawn_detached(&exe, &plan.relaunch_args);
-            outcome(false, "The new version failed to start, so the previous version was restored.".into())
+            let out = outcome(false, "The new version failed to start, so the previous version was restored.".into());
+            let _ = spawn_detached(&exe, &rollback_args);
+            out
         }
     }
 }
@@ -240,7 +276,13 @@ pub fn launch_helper(updates: &Path, plan: &ApplyPlan) -> Result<()> {
     let current = std::env::current_exe()?;
     let helper_dir = updates.join("helper");
     std::fs::create_dir_all(&helper_dir)?;
-    let helper = helper_dir.join(exe_name(&format!("{}-update-helper", brand::SLUG)));
+    // Prune older helper copies when no longer locked.
+    if let Ok(entries) = std::fs::read_dir(&helper_dir) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let helper = helper_dir.join(exe_name(&format!("{}-update-helper-{}", brand::SLUG, std::process::id())));
     std::fs::copy(&current, &helper)?;
     spawn_detached(&helper, &plan.to_args())?;
     Ok(())
@@ -304,5 +346,20 @@ mod tests {
         assert_eq!(Outcome::take(&path).map(|o| o.ok), Some(true));
         assert!(Outcome::take(&path).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_in_rejects_staged_dir_missing_exe() {
+        let staged = temp("missing-exe-staged");
+        let install = temp("missing-exe-install");
+        std::fs::write(staged.join("other.txt"), b"not-the-app").unwrap();
+        let exe = brand::exe_file();
+        std::fs::write(install.join(&exe), b"original").unwrap();
+
+        assert!(swap_in(&staged, &install).is_err());
+        assert_eq!(std::fs::read(install.join(&exe)).unwrap(), b"original");
+        assert!(!install.join("other.txt").exists());
+        let _ = std::fs::remove_dir_all(&staged);
+        let _ = std::fs::remove_dir_all(&install);
     }
 }

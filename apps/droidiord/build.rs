@@ -16,17 +16,12 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    let lane = std::env::var(brand::env("LANE")).unwrap_or_else(|_| "local-build".into());
-    let commit = std::env::var(brand::env("COMMIT"))
-        .ok()
-        .or_else(|| git(&["rev-parse", "HEAD"]))
-        .unwrap_or_else(|| "unknown".into());
-    let time = std::env::var(brand::env("COMMIT_TIME"))
-        .ok()
+    let lane = brand::env_var("LANE").unwrap_or_else(|| "local-build".into());
+    let commit = brand::env_var("COMMIT").or_else(|| git(&["rev-parse", "HEAD"])).unwrap_or_else(|| "unknown".into());
+    let time = brand::env_var("COMMIT_TIME")
         .or_else(|| git(&["show", "-s", "--format=%ct", "HEAD"]))
         .unwrap_or_else(|| "0".into());
-    let number: u64 = std::env::var(brand::env("COMMIT_NUMBER"))
-        .ok()
+    let number: u64 = brand::env_var("COMMIT_NUMBER")
         .and_then(|n| n.trim().parse().ok())
         .or_else(|| git(&["rev-list", "--count", "HEAD"]).and_then(|n| n.parse().ok()))
         .unwrap_or(0);
@@ -48,6 +43,8 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "windows" && target_env == "msvc" {
         println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+    } else if target_os == "windows" && target_env == "gnu" {
+        println!("cargo:rustc-link-arg-bins=-Wl,--stack,16777216");
     }
     if target_os == "windows" {
         embed_windows_resources(number);
@@ -55,8 +52,25 @@ fn main() {
 
     // Re-stamp when HEAD moves.
     if let Some(git_dir) = git(&["rev-parse", "--absolute-git-dir"]) {
-        println!("cargo:rerun-if-changed={git_dir}/HEAD");
-        println!("cargo:rerun-if-changed={git_dir}/logs/HEAD");
+        let dir = PathBuf::from(&git_dir);
+        let head = dir.join("HEAD");
+        if head.exists() {
+            println!("cargo:rerun-if-changed={}", head.display());
+            if let Ok(content) = std::fs::read_to_string(&head)
+                && let Some(ref_path) = content.trim().strip_prefix("ref: ")
+            {
+                let target_ref = dir.join(ref_path.trim());
+                if target_ref.exists() {
+                    println!("cargo:rerun-if-changed={}", target_ref.display());
+                }
+            }
+        }
+        for name in ["packed-refs", "logs/HEAD"] {
+            let path = dir.join(name);
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
     }
 }
 

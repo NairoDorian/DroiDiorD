@@ -44,20 +44,29 @@ public final class Icons {
         Set<String> seen = new HashSet<>();
         StringBuilder labels = new StringBuilder();
         int icons = 0;
-        for (ResolveInfo entry : entries) {
-            String pkg = entry.activityInfo.packageName;
-            if ((!only.isEmpty() && !only.contains(pkg)) || !seen.add(pkg)) {
-                continue;
+        Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        try {
+            for (ResolveInfo entry : entries) {
+                String pkg = entry.activityInfo.packageName;
+                if ((!only.isEmpty() && !only.contains(pkg)) || !seen.add(pkg)) {
+                    continue;
+                }
+                try {
+                    // The launcher's name for the app; tabs and line breaks would break the TSV.
+                    String label = String.valueOf(entry.loadLabel(pm)).replaceAll("[\\t\\r\\n]+", " ").trim();
+                    labels.append(pkg).append('\t').append(label).append('\n');
+                    Drawable icon = entry.loadIcon(pm);
+                    if (icon != null) {
+                        write(icon, bitmap, canvas, size, new File(out, pkg + ".png"));
+                        icons++;
+                    }
+                } catch (Throwable t) {
+                    System.err.println(pkg + ": " + t);
+                }
             }
-            // The launcher's name for the app; tabs and line breaks would break the TSV.
-            String label = String.valueOf(entry.loadLabel(pm)).replaceAll("[\\t\\r\\n]+", " ").trim();
-            labels.append(pkg).append('\t').append(label).append('\n');
-            try {
-                write(entry.loadIcon(pm), size, new File(out, pkg + ".png"));
-                icons++;
-            } catch (Exception e) {
-                System.err.println(pkg + ": " + e);
-            }
+        } finally {
+            bitmap.recycle();
         }
         try (FileOutputStream stream = new FileOutputStream(new File(out, "labels.tsv"))) {
             stream.write(labels.toString().getBytes(StandardCharsets.UTF_8));
@@ -67,10 +76,10 @@ public final class Icons {
     }
 
     /** Draws the whole icon (no launcher mask: the PC rounds the corners). */
-    private static void write(Drawable icon, int size, File file) throws Exception {
-        Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+    private static void write(Drawable icon, Bitmap bitmap, Canvas canvas, int size, File file) throws Exception {
+        bitmap.eraseColor(0);
         icon.setBounds(0, 0, size, size);
-        icon.draw(new Canvas(bitmap));
+        icon.draw(canvas);
         try (FileOutputStream stream = new FileOutputStream(file)) {
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream);
         }

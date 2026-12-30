@@ -28,6 +28,7 @@ pub struct DexSession {
 
 /// An in-progress Android 11+ QR pairing flow (see `discovery.rs`).
 pub struct PairingSession {
+    pub id: u64,
     pub name: String,
     pub cancel: Arc<AtomicBool>,
 }
@@ -66,6 +67,20 @@ impl AppState {
             && let Some(session) = pairing.take()
         {
             session.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// True if pairing flow `id` is still the active one.
+    pub fn is_pairing_active(&self, id: u64) -> bool {
+        self.pairing.lock().ok().and_then(|p| p.as_ref().map(|s| s.id == id)).unwrap_or(false)
+    }
+
+    /// Clears the active pairing slot only if it still holds flow `id`.
+    pub fn finish_pairing(&self, id: u64) {
+        if let Ok(mut pairing) = self.pairing.lock()
+            && pairing.as_ref().is_some_and(|s| s.id == id)
+        {
+            *pairing = None;
         }
     }
 

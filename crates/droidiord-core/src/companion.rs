@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 const APK: &[u8] = include_bytes!("../assets/companion.apk");
 /// The APK's version code. Bump it with every change to `android/companion`; older installs are replaced.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const PACKAGE: &str = "deskhelper.companion";
 /// Where the companion's "Send to PC" leaves files (`Share.java`); the adb shell may read and delete there.
 const SHARED: &str = "/sdcard/Android/data/deskhelper.companion/files/shared/";
@@ -27,8 +27,24 @@ const NOT_INSTALLED: &str = "the companion app is not installed";
 
 /// The installed companion's version code; `None` when it is not installed.
 pub async fn installed_version(serial: &str) -> Result<Option<u32>> {
-    let out = run_shell(serial, &format!("pm list packages --show-versioncode {PACKAGE}")).await?;
-    Ok(parse_version(&out))
+    if let Ok(out) = run_shell(serial, &format!("pm list packages --show-versioncode {PACKAGE}")).await
+        && let Some(ver) = parse_version(&out)
+    {
+        return Ok(Some(ver));
+    }
+    // Android 7/8 lacks `--show-versioncode`; fall back to `dumpsys package`.
+    let dump = run_shell(serial, &format!("dumpsys package {PACKAGE}")).await?;
+    Ok(parse_dumpsys_version(&dump))
+}
+
+fn parse_dumpsys_version(dump: &str) -> Option<u32> {
+    if !dump.contains(&format!("Package [{PACKAGE}]")) {
+        return None;
+    }
+    dump.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("versionCode=")?;
+        rest.split_whitespace().next()?.parse().ok()
+    })
 }
 
 /// `package:deskhelper.companion versionCode:1` (the filter also matches longer names).
@@ -41,8 +57,21 @@ fn parse_version(out: &str) -> Option<u32> {
 
 /// Installs (or updates) the companion and turns on its notification access.
 pub async fn install(serial: &str) -> Result<()> {
-    let local = crate::paths::data_dir().join("companion.apk");
-    tokio::fs::write(&local, APK).await?;
+    let local = crate::paths::data_dir().join(format!("companion-v{VERSION}.apk"));
+    if tokio::fs::metadata(&local).await.map(|m| m.len()).unwrap_or(0) != APK.len() as u64 {
+        if let Some(parent) = local.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp = local.with_extension(format!("apk.{}.tmp", std::process::id()));
+        tokio::fs::write(&tmp, APK).await?;
+        if tokio::fs::rename(&tmp, &local).await.is_err() {
+            let _ = tokio::fs::remove_file(&local).await;
+            if let Err(e) = tokio::fs::rename(&tmp, &local).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e.into());
+            }
+        }
+    }
     let path = local.to_string_lossy().into_owned();
     let out = match adb_checked(serial, &["install", "-r", &path]).await {
         // Signed on another machine, or newer: it keeps no data, so replace it.
@@ -105,14 +134,21 @@ pub async fn read_notifications(serial: &str) -> (Result<Vec<PhoneNotification>>
 }
 
 /// Android 15 hides "sensitive" notification text (and button titles) from listeners like the companion;
-/// `dumpsys --noredact` over adb still shows it, so take text and titles from there, matched by key.
+/// `dumpsys --noredact` over adb still shows it, so fill empty or redacted fields from there.
 fn fill_from_dump(list: &mut [PhoneNotification], dump: &[PhoneNotification]) {
+    let redacted = |s: &str| s.is_empty() || s.eq_ignore_ascii_case("Sensitive notification content hidden");
     for n in list {
         let Some(d) = dump.iter().find(|d| d.key == n.key) else { continue };
-        n.title.clone_from(&d.title);
-        n.text.clone_from(&d.text);
+        if !d.title.is_empty() && redacted(&n.title) {
+            n.title.clone_from(&d.title);
+        }
+        if !d.text.is_empty() && redacted(&n.text) {
+            n.text.clone_from(&d.text);
+        }
         for (action, seen) in n.actions.iter_mut().zip(&d.actions) {
-            action.title.clone_from(&seen.title);
+            if !seen.title.is_empty() && action.title.is_empty() {
+                action.title.clone_from(&seen.title);
+            }
         }
     }
 }
@@ -122,23 +158,38 @@ fn fill_from_dump(list: &mut [PhoneNotification], dump: &[PhoneNotification]) {
 pub async fn watch(core: Core, serial: String) -> Result<()> {
     use tokio::io::AsyncBufReadExt;
 
-    if installed_version(&serial).await?.is_some_and(|v| v < VERSION) {
+    let version = installed_version(&serial).await?;
+    let Some(installed) = version else { return Ok(()) };
+    let upgraded = installed < VERSION;
+    if upgraded {
         install(&serial).await?;
         core.emit(CoreEvent::Log { source: "companion".into(), line: format!("updated on {serial} to {VERSION}") });
     }
     let out = adb_checked(&serial, &["forward", "tcp:0", SOCKET]).await?;
     let port: u16 =
         out.trim().parse().map_err(|_| Error::other(format!("adb forward gave no port: {}", out.trim())))?;
-    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
-    // The forward is only needed to connect; the connection outlives it.
-    let _ = adb_checked(&serial, &["forward", "--remove", &format!("tcp:{port}")]).await;
-    let mut lines = tokio::io::BufReader::new(stream?).lines();
-    // Anything shared while no PC listened is waiting.
-    core.emit(CoreEvent::PhoneShared { serial: serial.clone() });
+    let port_spec = format!("tcp:{port}");
+
+    // Connect with brief retries after an upgrade while `NotificationListenerService` rebinds.
+    let attempts = if upgraded { 10 } else { 1 };
+    let mut connected_stream = None;
+    for i in 0..attempts {
+        if let Ok(s) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            connected_stream = Some(s);
+            break;
+        }
+        if i + 1 < attempts {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+    // The forward is only needed to connect; remove it regardless of connect outcome.
+    let _ = adb_checked(&serial, &["forward", "--remove", &port_spec]).await;
+    let stream = connected_stream.ok_or_else(|| Error::other("could not connect to the companion socket"))?;
+    let mut lines = tokio::io::BufReader::new(stream).lines();
     while let Some(line) = lines.next_line().await? {
         match line.as_str() {
+            "ready" | "shared" => core.emit(CoreEvent::PhoneShared { serial: serial.clone() }),
             "changed" => core.emit(CoreEvent::PhoneChanged { serial: serial.clone() }),
-            "shared" => core.emit(CoreEvent::PhoneShared { serial: serial.clone() }),
             _ => {}
         }
     }
@@ -158,14 +209,27 @@ pub struct Shared {
 /// never overwriting, and reads shared text. Each item is deleted on the phone once the PC has it.
 pub async fn take_shared(serial: &str, local_dir: &Path) -> Result<Shared> {
     let list = run_shell(serial, &format!("find {SHARED} -type f ! -name '*.part' 2>/dev/null; true")).await?;
+    let adb = crate::adb::require_adb()?;
     let mut shared = Shared::default();
     for path in shared_paths(&list) {
         if path.ends_with("/.text") {
-            shared.text = Some(run_shell(serial, &format!("cat {}", sh_quote(path))).await?);
+            let cmd = format!("cat {}", sh_quote(path));
+            let output = crate::process::tokio_command(&adb).args(["-s", serial, "exec-out", &cmd]).output().await?;
+            if !output.status.success() {
+                tracing::warn!(%path, "could not read shared text");
+                continue;
+            }
+            shared.text = Some(String::from_utf8_lossy(&output.stdout).into_owned());
         } else {
-            shared.files.push(crate::files::pull(serial, path, local_dir).await?);
+            match crate::files::pull(serial, path, local_dir).await {
+                Ok(local) => shared.files.push(local),
+                Err(e) => {
+                    tracing::warn!(%path, %e, "could not pull shared file; skipping");
+                    continue;
+                }
+            }
         }
-        run_shell(serial, &format!("rm {}", sh_quote(path))).await?;
+        let _ = run_shell(serial, &format!("rm {}", sh_quote(path))).await;
     }
     // Emptied share folders; a fresh one may still be about to get its files.
     let _ = run_shell(serial, &format!("find {SHARED} -mindepth 1 -type d -empty -mmin +1 -delete; true")).await;
@@ -177,7 +241,7 @@ fn shared_paths(list: &str) -> Vec<&str> {
     let mut paths: Vec<&str> = list
         .lines()
         .map(str::trim)
-        .filter(|p| p.starts_with(SHARED) && !p.ends_with(".part") && !p.contains("/../"))
+        .filter(|p| p.starts_with(SHARED) && !p.ends_with(".part") && !p.contains("/../") && !p.contains('\\'))
         .collect();
     paths.sort_unstable();
     paths
@@ -261,21 +325,34 @@ pub async fn set_clipboard(serial: &str, text: &str) -> Result<()> {
 
 async fn call(serial: &str, command: &str, extras: &str) -> Result<String> {
     // -f 32 (FLAG_INCLUDE_STOPPED_PACKAGES): reaches the app before anything has started it.
-    let out = run_shell(serial, &format!("am broadcast -f 32 -n {PACKAGE}/.Commands -a {command}{extras}")).await?;
-    parse_result(&out)
+    // Read stdout only so adb stderr notices cannot corrupt the trailing `data="…"` delimiter.
+    let adb = crate::adb::require_adb()?;
+    let shell_cmd = format!("am broadcast -f 32 -n {PACKAGE}/.Commands -a {command}{extras}");
+    let output = crate::process::tokio_command(&adb).args(["-s", serial, "shell", &shell_cmd]).output().await?;
+    if !output.status.success() {
+        let combined = crate::adb::combined_output(&output);
+        return Err(Error::Other(if combined.is_empty() {
+            "the companion broadcast exited with a non-zero status".into()
+        } else {
+            combined
+        }));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_result(&stdout)
 }
 
 /// `am broadcast` ends with `Broadcast completed: result=N, data="…"`: 1 and the answer, or 0 and an
-/// error. 0 with no data means no receiver: the app is not installed.
+/// error. 0 with no `data=` means no receiver: the app is not installed.
 fn parse_result(out: &str) -> Result<String> {
     let (_, tail) = out
         .split_once("Broadcast completed: result=")
         .ok_or_else(|| Error::other(format!("no answer from the companion app: {}", out.trim())))?;
     let code: String = tail.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+    let has_data = tail.contains("data=\"");
     let data = tail.split_once("data=\"").map(|(_, d)| d.trim_end().strip_suffix('"').unwrap_or(d)).unwrap_or("");
     match code.as_str() {
         "1" => Ok(data.to_string()),
-        "0" if data.is_empty() => Err(Error::other(NOT_INSTALLED)),
+        "0" if !has_data => Err(Error::other(NOT_INSTALLED)),
         _ => {
             Err(Error::other(if data.is_empty() { format!("the companion app answered {code}") } else { data.into() }))
         }
@@ -367,5 +444,23 @@ mod tests {
         fill_from_dump(&mut list, &dump);
         assert_eq!((list[0].title.as_str(), list[0].text.as_str()), ("555-1234", "Lunch at noon?"));
         assert_eq!(list[0].actions[1], action("Reply", true));
+    }
+
+    #[test]
+    fn distinguishes_empty_data_error_and_preserves_unredacted_text() {
+        let empty_err = parse_result("Broadcast completed: result=0, data=\"\"\n").unwrap_err().to_string();
+        assert_ne!(empty_err, NOT_INSTALLED);
+        let missing = parse_result("Broadcast completed: result=0\n").unwrap_err().to_string();
+        assert_eq!(missing, NOT_INSTALLED);
+
+        let mut list = vec![PhoneNotification {
+            key: "k".into(),
+            title: "Alice".into(),
+            text: "Real message".into(),
+            ..Default::default()
+        }];
+        let dump = [PhoneNotification { key: "k".into(), title: "".into(), text: "".into(), ..Default::default() }];
+        fill_from_dump(&mut list, &dump);
+        assert_eq!((list[0].title.as_str(), list[0].text.as_str()), ("Alice", "Real message"));
     }
 }

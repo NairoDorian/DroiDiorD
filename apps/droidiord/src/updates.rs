@@ -42,14 +42,20 @@ fn outcome_file() -> PathBuf {
     updates_dir().join("last-update.json")
 }
 
-/// Startup: report the last update's outcome, pick up a build staged by an
+/// Startup: report the last update's outcome (or `--updated`), pick up a build staged by an
 /// earlier session, and check the lane when the user wants that.
-pub fn on_start(app: &mut DroidApp, window: &mut Window, cx: &mut Context<DroidApp>) {
+pub fn on_start(app: &mut DroidApp, just_updated: bool, window: &mut Window, cx: &mut Context<DroidApp>) {
     if let Some(outcome) = Outcome::take(&outcome_file()) {
         if outcome.ok {
             app.success(window, cx, outcome.message);
         } else {
             app.error(window, cx, outcome.message);
+        }
+    } else if just_updated {
+        app.success(window, cx, format!("{} was updated to {}.", brand::NAME, app.build.version));
+        // Clean up staged builds once we successfully booted the new version.
+        for lane in droidiord_update::LANES {
+            let _ = std::fs::remove_dir_all(updates_dir().join(lane));
         }
     }
     let lane = app.lane();
@@ -78,6 +84,8 @@ impl DroidApp {
     }
 
     pub fn set_lane(&mut self, lane: String) {
+        self.update_gen = self.update_gen.wrapping_add(1);
+        self.update_task = None;
         self.update_settings.lane = Some(lane);
         let _ = self.store.set_setting("updates", &self.update_settings);
         self.update = UpdatePhase::NotChecked;
@@ -91,14 +99,23 @@ impl DroidApp {
         if matches!(self.update, UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Installing) {
             return;
         }
+        self.update_gen = self.update_gen.wrapping_add(1);
+        let generation = self.update_gen;
         self.update = UpdatePhase::Checking;
+        cx.notify();
         let lane = self.lane();
         let source = Source::from_env(DEFAULT_REPO);
-        self.run(
-            window,
-            cx,
-            async move { droidiord_update::fetch_manifest(&source, lane).await },
-            |app, result, window, cx| {
+        let handle = self.core.spawn(async move { droidiord_update::fetch_manifest(&source, lane).await });
+        self.update_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = match handle.await {
+                Ok(r) => r,
+                Err(e) => Err(droidiord_update::Error::Other(format!("update check failed: {e}"))),
+            };
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app.update_gen != generation {
+                    return;
+                }
+                app.update_task = None;
                 app.update = match result {
                     Err(e) => UpdatePhase::Failed(e.to_string()),
                     Ok(manifest) => match droidiord_update::compare(&app.build, &manifest) {
@@ -115,16 +132,24 @@ impl DroidApp {
                         }
                     },
                 };
-            },
-        );
+                cx.notify();
+            });
+        }));
     }
 
     pub fn download_update(&mut self, manifest: Manifest, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.update, UpdatePhase::Downloading { .. } | UpdatePhase::Installing) {
+            return;
+        }
         let target = self.build.target.clone();
         let Some(asset) = manifest.asset_for(&target).cloned() else {
             self.update = UpdatePhase::NoBuildForThisComputer;
+            cx.notify();
             return;
         };
+        self.update_gen = self.update_gen.wrapping_add(1);
+        let generation = self.update_gen;
+        let expected_lane = self.lane();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DownloadMessage>();
         let source = Source::from_env(DEFAULT_REPO);
         let updates = updates_dir();
@@ -138,7 +163,7 @@ impl DroidApp {
             .await
             {
                 Ok((bytes, signature)) => tokio::task::spawn_blocking(move || {
-                    stage::stage(&bytes, signature.as_deref(), &worker, &target, &updates)
+                    stage::stage(&bytes, signature.as_deref(), &worker, expected_lane, &target, &updates)
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -148,13 +173,18 @@ impl DroidApp {
             let _ = tx.send(DownloadMessage::Done(staged));
         });
         self.update = UpdatePhase::Downloading { done: 0, total };
-        let task = cx.spawn_in(window, async move |this, cx| {
+        cx.notify();
+        self.update_task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(message) = rx.recv().await {
                 let last = matches!(message, DownloadMessage::Done(_));
                 let alive = this.update_in(cx, |app, window, cx| {
+                    if app.update_gen != generation {
+                        return;
+                    }
                     match message {
                         DownloadMessage::Progress(done, total) => app.update = UpdatePhase::Downloading { done, total },
                         DownloadMessage::Done(Ok(staged)) => {
+                            app.update_task = None;
                             app.info(
                                 window,
                                 cx,
@@ -162,7 +192,10 @@ impl DroidApp {
                             );
                             app.update = UpdatePhase::Ready(staged);
                         }
-                        DownloadMessage::Done(Err(e)) => app.update = UpdatePhase::Failed(e),
+                        DownloadMessage::Done(Err(e)) => {
+                            app.update_task = None;
+                            app.update = UpdatePhase::Failed(e);
+                        }
                     }
                     cx.notify();
                 });
@@ -170,8 +203,7 @@ impl DroidApp {
                     break;
                 }
             }
-        });
-        self._tasks.push(task);
+        }));
     }
 
     /// Hand over to the helper and quit.
@@ -199,28 +231,40 @@ impl DroidApp {
 
     pub fn install_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = install::default_install_dir();
-        let result = std::env::current_exe()
-            .map_err(droidiord_update::Error::from)
-            .and_then(|exe| install::install_from(&exe, &target, &self.build));
-        match result {
-            Ok(installed) => {
-                self.confirm(
-                    window,
-                    cx,
-                    format!("{} is installed for this user.", brand::NAME),
-                    format!("{}\nStart the installed copy now? This window closes.", installed.display()),
-                    "Start it",
-                    move |_, _, cx| {
-                        let _ = droidiord_update::platform::spawn_detached(&installed, &[]);
-                        cx.quit();
-                    },
-                );
-            }
-            Err(e) => self.error(window, cx, format!("Install failed: {e}")),
-        }
+        let build = self.build.clone();
+        self.run_busy(
+            "install",
+            window,
+            cx,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    std::env::current_exe()
+                        .map_err(droidiord_update::Error::from)
+                        .and_then(|exe| install::install_from(&exe, &target, &build))
+                })
+                .await
+                .map_err(|e| droidiord_update::Error::Other(e.to_string()))?
+            },
+            |app, result, window, cx| match result {
+                Ok(installed) => {
+                    app.confirm(
+                        window,
+                        cx,
+                        format!("{} is installed for this user.", brand::NAME),
+                        format!("{}\nStart the installed copy now? This window closes.", installed.display()),
+                        "Start it",
+                        move |_, _, cx| {
+                            let _ = droidiord_update::platform::spawn_detached(&installed, &[]);
+                            cx.quit();
+                        },
+                    );
+                }
+                Err(e) => app.error(window, cx, format!("Install failed: {e}")),
+            },
+        );
     }
 
     pub fn is_installed_copy(&self) -> bool {
-        std::env::current_exe().map(|e| install::is_installed(&e)).unwrap_or(false)
+        self.is_installed_copy
     }
 }

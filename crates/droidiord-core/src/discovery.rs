@@ -251,14 +251,20 @@ pub fn start_qr_pairing(core: &Core) -> Result<QrPairing> {
     let payload = format!("WIFI:T:ADB;S:{name};P:{password};;");
     let (modules, width) = qr_modules(&payload)?;
 
+    let session_id = core.state().next_generation();
     let cancel = Arc::new(AtomicBool::new(false));
     if let Ok(mut slot) = core.state().pairing.lock() {
-        *slot = Some(PairingSession { name: name.clone(), cancel: cancel.clone() });
+        *slot = Some(PairingSession { id: session_id, name: name.clone(), cancel: cancel.clone() });
     }
 
     let emitter = core.clone();
     let emit = move |stage: PairingStage, message: String, address: Option<String>| {
-        emitter.emit(CoreEvent::Pairing(PairingEvent { stage, message, address }));
+        if emitter.state().is_pairing_active(session_id) {
+            emitter.emit(CoreEvent::Pairing(PairingEvent { stage, message, address }));
+            if stage.is_final() {
+                emitter.state().finish_pairing(session_id);
+            }
+        }
     };
     emit(
         PairingStage::Waiting,
@@ -269,7 +275,6 @@ pub fn start_qr_pairing(core: &Core) -> Result<QrPairing> {
     let watcher_name = name.clone();
     let runner = core.clone();
     core.spawn_blocking(move || {
-        let _keep_runtime = runner;
         let daemon = match ServiceDaemon::new() {
             Ok(d) => d,
             Err(e) => return emit(PairingStage::Failed, format!("mDNS unavailable: {e}"), None),
@@ -283,7 +288,7 @@ pub fn start_qr_pairing(core: &Core) -> Result<QrPairing> {
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut pair_target: Option<(IpAddr, u16)> = None;
         while Instant::now() < deadline && pair_target.is_none() {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) || !runner.state().is_pairing_active(session_id) {
                 let _ = daemon.shutdown();
                 return emit(PairingStage::Cancelled, "Pairing cancelled".into(), None);
             }
@@ -302,31 +307,27 @@ pub fn start_qr_pairing(core: &Core) -> Result<QrPairing> {
             let _ = daemon.shutdown();
             return emit(PairingStage::Failed, "Timed out waiting for the phone to scan the QR code".into(), None);
         };
-        let pair_addr = format!("{ip}:{port}");
+        let pair_addr = std::net::SocketAddr::new(ip, port).to_string();
         emit(PairingStage::Found, format!("Phone found at {pair_addr}, pairing…"), Some(pair_addr.clone()));
 
-        // Phase 2: adb pair. We are on a blocking thread, so a local runtime is fine.
-        let block_on = |future: std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| Error::Other(format!("runtime: {e}")))
-                .and_then(|rt| rt.block_on(future))
-        };
+        // Phase 2: adb pair on the existing tokio runtime handle.
+        let handle = tokio::runtime::Handle::current();
         let pair_password = password.clone();
         let pair_address = pair_addr.clone();
-        if let Err(e) = block_on(Box::pin(async move { adb::pair(&pair_address, &pair_password).await })) {
+        if let Err(e) = handle.block_on(async move { adb::pair(&pair_address, &pair_password).await }) {
             let _ = daemon.shutdown();
             return emit(PairingStage::Failed, format!("adb pair failed: {e}"), Some(pair_addr));
         }
         emit(PairingStage::Found, "Paired. Looking for the connect port…".into(), Some(pair_addr.clone()));
 
         // Phase 3: find the matching _adb-tls-connect service (same IP) and connect.
+        let mut cancelled = false;
         let connect_port = (|| {
             let rx = daemon.browse(SVC_CONNECT).ok()?;
             let deadline = Instant::now() + Duration::from_secs(8);
             while Instant::now() < deadline {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || !runner.state().is_pairing_active(session_id) {
+                    cancelled = true;
                     return None;
                 }
                 if let Ok(ServiceEvent::ServiceResolved(info)) = rx.recv_timeout(Duration::from_millis(300))
@@ -340,11 +341,15 @@ pub fn start_qr_pairing(core: &Core) -> Result<QrPairing> {
         let _ = daemon.stop_browse(SVC_CONNECT);
         let _ = daemon.shutdown();
 
+        if cancelled || cancel.load(Ordering::Relaxed) {
+            return emit(PairingStage::Cancelled, "Pairing cancelled".into(), None);
+        }
+
         match connect_port {
             Some(cport) => {
                 let host = ip.to_string();
-                let result = block_on(Box::pin(async move { adb::connect(&host, cport).await }));
-                let addr = format!("{ip}:{cport}");
+                let result = handle.block_on(async move { adb::connect(&host, cport).await });
+                let addr = std::net::SocketAddr::new(ip, cport).to_string();
                 match result {
                     Ok(msg) => emit(PairingStage::Connected, msg, Some(addr)),
                     Err(e) => emit(PairingStage::Failed, format!("Paired, but connect failed: {e}"), Some(addr)),

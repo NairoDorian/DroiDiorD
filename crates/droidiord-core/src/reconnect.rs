@@ -49,6 +49,10 @@ impl ReconnectSchedule {
         self.pending.contains_key(serial)
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Feed the current device list; returns what to do now.
     pub fn on_devices(&mut self, devices: &[Device], now: Instant) -> Vec<ReconnectAction> {
         let mut actions = Vec::new();

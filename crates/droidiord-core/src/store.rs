@@ -54,6 +54,7 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let current = db::schema_version(&conn)?;
@@ -85,6 +86,7 @@ impl Store {
 
     pub fn open_in_memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         db::migrate(&mut conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -143,11 +145,23 @@ impl Store {
         Ok(self.presets()?.into_iter().find(|p| p.id == id))
     }
 
-    /// Insert a preset with its own id.
+    /// Insert or update a preset with its own id without triggering `ON DELETE SET NULL`
+    /// on `device_profiles.default_preset_id`.
     pub fn insert_preset(&self, preset: &Preset) -> Result<()> {
         let id = if preset.id.trim().is_empty() { new_id() } else { preset.id.clone() };
-        self.conn()?.execute(
-            "INSERT OR REPLACE INTO presets (id, name, config_json, tags, is_default) VALUES (?1, ?2, ?3, ?4, ?5)",
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        if preset.is_default {
+            tx.execute("UPDATE presets SET is_default = 0 WHERE id != ?1", params![id])?;
+        }
+        tx.execute(
+            "INSERT INTO presets (id, name, config_json, tags, is_default) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               config_json = excluded.config_json,
+               tags = excluded.tags,
+               is_default = excluded.is_default,
+               updated_at = strftime('%s','now')",
             params![
                 id,
                 preset.name,
@@ -156,6 +170,7 @@ impl Store {
                 i64::from(preset.is_default)
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -210,7 +225,10 @@ impl Store {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         tx.execute("UPDATE presets SET is_default = 0", [])?;
-        tx.execute("UPDATE presets SET is_default = 1 WHERE id = ?1", params![id])?;
+        let updated = tx.execute("UPDATE presets SET is_default = 1 WHERE id = ?1", params![id])?;
+        if updated == 0 {
+            return Err(Error::other("Preset not found."));
+        }
         tx.commit()?;
         Ok(())
     }
@@ -341,9 +359,20 @@ impl Store {
     /// Save the whole shell as JSON in settings, and mirror the columns
     /// OMEGUI's `dex_desktop_configs` table has.
     pub fn save_shell(&self, key: &str, shell: &DesktopShell) -> Result<()> {
-        self.set_setting(&format!("shell:{key}"), shell)?;
         let ff = crate::dex::form_factor(&shell.default_form_factor);
-        self.conn()?.execute(
+        let setting_key = format!("shell:{key}");
+        let shell_json = serde_json::to_string(shell)?;
+        let grid_json = serde_json::to_string(&shell.grid_items)?;
+        let pins_json = serde_json::to_string(&shell.pinned_packages)?;
+        let widgets_json = serde_json::to_string(&shell.widgets)?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, strftime('%s','now'))
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![setting_key, shell_json],
+        )?;
+        tx.execute(
             "INSERT INTO dex_desktop_configs (
                serial, wallpaper_type, wallpaper_value, wallpaper_blur, wallpaper_dim,
                taskbar_pos, taskbar_autohide, icon_size, grid_items_json,
@@ -371,14 +400,15 @@ impl Store {
                 shell.wallpaper_dim,
                 shell.taskbar_pos,
                 shell.icon_size,
-                serde_json::to_string(&shell.grid_items)?,
-                serde_json::to_string(&shell.pinned_packages)?,
-                serde_json::to_string(&shell.widgets)?,
+                grid_json,
+                pins_json,
+                widgets_json,
                 format!("{}x{}", ff.width, ff.height),
                 ff.dpi,
                 shell.default_hwdec
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -478,28 +508,113 @@ impl Store {
     /// Copy presets, profiles, history and desktop layouts from an OMEGUI
     /// database. Rows that exist here already are kept.
     pub fn import_omegui(&self, path: &Path) -> Result<ImportReport> {
-        let conn = self.conn()?;
+        if !path.is_file() {
+            return Err(Error::Other(format!("database file not found: {}", path.display())));
+        }
+        let mut conn = self.conn()?;
         conn.execute("ATTACH DATABASE ?1 AS omegui", params![path.to_string_lossy()])?;
         let result = (|| -> Result<ImportReport> {
-            let presets = conn.execute(
+            let tx = conn.transaction()?;
+            let presets = tx.execute(
                 "INSERT OR IGNORE INTO presets (id, name, config_json, tags, is_default, created_at, updated_at)
                  SELECT id, name, config_json, tags, 0, created_at, updated_at FROM omegui.presets",
                 [],
             )?;
-            let profiles = conn.execute(
+            let profiles = tx.execute(
                 "INSERT OR IGNORE INTO device_profiles (serial, alias, default_preset_id, auto_launch, last_seen, config_overrides)
                  SELECT serial, alias,
                         CASE WHEN default_preset_id IN (SELECT id FROM presets) THEN default_preset_id END,
                         auto_launch, last_seen, config_overrides FROM omegui.device_profiles",
                 [],
             )?;
-            let history = conn.execute(
+            let history = tx.execute(
                 "INSERT OR IGNORE INTO command_history (command, serial, used_count, last_used, config_json)
                  SELECT command, serial, used_count, last_used, config_json FROM omegui.command_history",
                 [],
             )?;
-            let shells =
-                conn.execute("INSERT OR IGNORE INTO dex_desktop_configs SELECT * FROM omegui.dex_desktop_configs", [])?;
+            let shells = tx.execute(
+                "INSERT OR IGNORE INTO dex_desktop_configs (
+                   serial, wallpaper_type, wallpaper_value, wallpaper_blur, wallpaper_dim,
+                   taskbar_pos, taskbar_autohide, icon_size, grid_items_json,
+                   pinned_pkgs_json, widgets_json, default_res, default_dpi, default_hwdec, updated_at
+                 ) SELECT
+                   serial, wallpaper_type, wallpaper_value, wallpaper_blur, wallpaper_dim,
+                   taskbar_pos, taskbar_autohide, icon_size, grid_items_json,
+                   pinned_pkgs_json, widgets_json, default_res, default_dpi, default_hwdec, updated_at
+                 FROM omegui.dex_desktop_configs",
+                [],
+            )?;
+            // Mirror imported desktop shells into `app_settings` (`shell:<serial>`) so `Store::shell()` reads them.
+            let mut shell_rows = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT serial, wallpaper_type, wallpaper_value, wallpaper_blur, wallpaper_dim,
+                            taskbar_pos, icon_size, grid_items_json, pinned_pkgs_json, widgets_json, default_hwdec
+                     FROM omegui.dex_desktop_configs",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<u32>>(3)?,
+                        row.get::<_, Option<u32>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                    ))
+                })?;
+                for row in rows {
+                    shell_rows.push(row?);
+                }
+            }
+            for (serial, wtype, wval, wblur, wdim, tpos, isize, grid, pins, widgets, hwdec) in shell_rows {
+                let mut shell = DesktopShell::default();
+                if let Some(v) = wtype {
+                    shell.wallpaper_type = v;
+                }
+                if let Some(v) = wval {
+                    shell.wallpaper_value = v;
+                }
+                if let Some(v) = wblur {
+                    shell.wallpaper_blur = v;
+                }
+                if let Some(v) = wdim {
+                    shell.wallpaper_dim = v;
+                }
+                if let Some(v) = tpos {
+                    shell.taskbar_pos = v;
+                }
+                if let Some(v) = isize {
+                    shell.icon_size = v;
+                }
+                if let Some(json) = grid
+                    && let Ok(parsed) = serde_json::from_str(&json)
+                {
+                    shell.grid_items = parsed;
+                }
+                if let Some(json) = pins
+                    && let Ok(parsed) = serde_json::from_str(&json)
+                {
+                    shell.pinned_packages = parsed;
+                }
+                if let Some(json) = widgets
+                    && let Ok(parsed) = serde_json::from_str(&json)
+                {
+                    shell.widgets = parsed;
+                }
+                if let Some(v) = hwdec {
+                    shell.default_hwdec = v;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES (?1, ?2, strftime('%s','now'))",
+                    params![format!("shell:{serial}"), serde_json::to_string(&shell)?],
+                )?;
+            }
+            tx.commit()?;
             Ok(ImportReport { presets, profiles, history, shells })
         })();
         let _ = conn.execute("DETACH DATABASE omegui", []);
@@ -633,6 +748,45 @@ mod tests {
         assert_eq!(report.presets, 5);
         assert_eq!(report.profiles, 1);
         assert!(store.presets().unwrap().iter().any(|p| p.name == "From OMEGUI"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_preset_preserves_profile_fk_and_rejects_missing_default() {
+        let store = Store::open_in_memory().unwrap();
+        let saved = store.save_preset_as("Keep Me", &ScrcpyConfig::default()).unwrap();
+        let mut profile = DeviceProfile::new("FKDEV");
+        profile.default_preset_id = Some(saved.id.clone());
+        store.upsert_profile(&profile).unwrap();
+
+        let mut updated = saved.clone();
+        updated.name = "Renamed".into();
+        updated.is_default = true;
+        store.insert_preset(&updated).unwrap();
+
+        let loaded = store.profiles().unwrap().remove("FKDEV").unwrap();
+        assert_eq!(loaded.default_preset_id.as_deref(), Some(saved.id.as_str()));
+        assert!(store.set_default_preset("does-not-exist").is_err());
+    }
+
+    #[test]
+    fn import_omegui_mirrors_dex_desktop_configs_into_shell_settings() {
+        let dir = std::env::temp_dir().join(format!("import-shell-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_path = dir.join("omegui.db");
+        {
+            let old = Store::open(&old_path).unwrap();
+            let mut shell = DesktopShell::default();
+            shell.wallpaper_value = "nord-frost".into();
+            shell.icon_size = "large".into();
+            old.save_shell("DEX1", &shell).unwrap();
+        }
+        let store = Store::open_in_memory().unwrap();
+        let report = store.import_omegui(&old_path).unwrap();
+        assert_eq!(report.shells, 1);
+        let imported = store.shell_for(Some("DEX1"));
+        assert_eq!(imported.wallpaper_value, "nord-frost");
+        assert_eq!(imported.icon_size, "large");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,6 +22,8 @@ import org.json.JSONObject;
  * code 1 and the data (JSON for {@code list} and {@code media}), or code 0 and an error message.
  */
 public final class Commands extends BroadcastReceiver {
+    private static final int MAX_TEXT_CHARS = 4096;
+
     @Override
     public void onReceive(Context context, Intent intent) {
         try {
@@ -34,8 +36,15 @@ public final class Commands extends BroadcastReceiver {
     private static String run(Context context, Intent intent) throws Exception {
         if ("clip".equals(intent.getAction())) {
             // Apps may set the clipboard from the background; only reading needs focus.
-            String text = String.valueOf(intent.getStringExtra("text"));
+            if (!intent.hasExtra("text")) {
+                throw new IllegalArgumentException("missing text");
+            }
+            String raw = intent.getStringExtra("text");
+            String text = raw == null ? "" : raw;
             ClipboardManager clipboard = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null) {
+                throw new IllegalStateException("clipboard service unavailable");
+            }
             clipboard.setPrimaryClip(ClipData.newPlainText("PC", text));
             return "ok";
         }
@@ -51,8 +60,11 @@ public final class Commands extends BroadcastReceiver {
             return Media.now(context);
         }
         String key = intent.getStringExtra("key");
+        if (key == null) {
+            throw new IllegalArgumentException("that notification is gone");
+        }
         StatusBarNotification[] found = listener.getActiveNotifications(new String[] {key});
-        if (key == null || found == null || found.length == 0) {
+        if (found == null || found.length == 0) {
             throw new IllegalArgumentException("that notification is gone");
         }
         Notification n = found[0].getNotification();
@@ -60,9 +72,14 @@ public final class Commands extends BroadcastReceiver {
             case "dismiss":
                 listener.cancelNotification(key);
                 return "ok";
-            case "action":
-                action(n, intent.getIntExtra("index", -1)).actionIntent.send();
+            case "action": {
+                Notification.Action a = action(n, intent.getIntExtra("index", -1));
+                if (a.actionIntent == null) {
+                    throw new IllegalArgumentException("that action cannot be run");
+                }
+                a.actionIntent.send();
                 return "ok";
+            }
             case "reply":
                 reply(context, n, intent.getIntExtra("index", -1), intent.getStringExtra("text"));
                 return "ok";
@@ -81,6 +98,9 @@ public final class Commands extends BroadcastReceiver {
     /** Fills the action's text field and sends it, as a reply typed on the phone would. */
     private static void reply(Context context, Notification n, int index, String text) throws Exception {
         Notification.Action a = action(n, index);
+        if (a.actionIntent == null) {
+            throw new IllegalArgumentException("that action cannot be run");
+        }
         RemoteInput[] inputs = a.getRemoteInputs();
         if (inputs == null || inputs.length == 0 || text == null) {
             throw new IllegalArgumentException("that action takes no reply");
@@ -100,7 +120,7 @@ public final class Commands extends BroadcastReceiver {
         StatusBarNotification[] active = listener.getActiveNotifications();
         for (StatusBarNotification sbn : active == null ? new StatusBarNotification[0] : active) {
             Notification n = sbn.getNotification();
-            Bundle extras = n.extras;
+            Bundle extras = n.extras == null ? Bundle.EMPTY : n.extras;
             CharSequence text = extras.getCharSequence(Notification.EXTRA_TEXT);
             if (text == null) {
                 text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
@@ -108,8 +128,8 @@ public final class Commands extends BroadcastReceiver {
             JSONObject o = new JSONObject();
             o.put("key", sbn.getKey());
             o.put("package", sbn.getPackageName());
-            o.put("title", str(extras.getCharSequence(Notification.EXTRA_TITLE)));
-            o.put("text", str(text));
+            o.put("title", str(extras.getCharSequence(Notification.EXTRA_TITLE), MAX_TEXT_CHARS));
+            o.put("text", str(text, MAX_TEXT_CHARS));
             if (n.when > 0) {
                 o.put("whenMs", n.when);
             }
@@ -119,7 +139,7 @@ public final class Commands extends BroadcastReceiver {
             for (Notification.Action a : n.actions == null ? new Notification.Action[0] : n.actions) {
                 RemoteInput[] inputs = a.getRemoteInputs();
                 actions.put(new JSONObject()
-                        .put("title", str(a.title))
+                        .put("title", str(a.title, MAX_TEXT_CHARS))
                         .put("reply", inputs != null && inputs.length > 0));
             }
             o.put("actions", actions);
@@ -128,7 +148,11 @@ public final class Commands extends BroadcastReceiver {
         return out.toString();
     }
 
-    private static String str(CharSequence s) {
-        return s == null ? "" : s.toString();
+    private static String str(CharSequence s, int max) {
+        if (s == null) {
+            return "";
+        }
+        String text = s.toString();
+        return text.length() <= max ? text : text.substring(0, max);
     }
 }

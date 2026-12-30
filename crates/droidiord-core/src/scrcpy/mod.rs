@@ -485,11 +485,13 @@ impl ScrcpyConfig {
             if let Some(x) = w.y {
                 a.push(format!("--window-y={x}"));
             }
-            if let Some(x) = w.width {
-                a.push(format!("--window-width={x}"));
-            }
-            if let Some(x) = w.height {
-                a.push(format!("--window-height={x}"));
+            if !app.flex_display {
+                if let Some(x) = w.width {
+                    a.push(format!("--window-width={x}"));
+                }
+                if let Some(x) = w.height {
+                    a.push(format!("--window-height={x}"));
+                }
             }
         }
 
@@ -531,6 +533,9 @@ impl ScrcpyConfig {
 
         // ---- Camera (--video-source=camera) ----
         if cam.enabled {
+            if v.enabled && set(&v.video_source).is_none() {
+                a.push("--video-source=camera".into());
+            }
             if let Some(x) = set(&cam.camera_id) {
                 a.push(format!("--camera-id={x}"));
             }
@@ -672,16 +677,18 @@ pub fn resolve_binary(name: &str, custom_dir: Option<&str>) -> Option<PathBuf> {
     let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
 
     let settings_dir = custom_bin_dir();
-    let env_dir = std::env::var(brand::env("BIN_DIR")).ok();
-    if let Some(dir) = custom_dir.filter(|d| !d.trim().is_empty()).or(settings_dir.as_deref()).or(env_dir.as_deref()) {
+    let env_dir = brand::env_var("BIN_DIR");
+    for dir in
+        [custom_dir.filter(|d| !d.trim().is_empty()), settings_dir.as_deref(), env_dir.as_deref()].into_iter().flatten()
+    {
         let p = PathBuf::from(dir).join(&exe);
-        if p.exists() {
+        if p.is_file() {
             return Some(p);
         }
     }
 
     let managed = crate::paths::managed_bin_dir().join(&exe);
-    if managed.exists() {
+    if managed.is_file() {
         return Some(managed);
     }
 
@@ -689,14 +696,14 @@ pub fn resolve_binary(name: &str, custom_dir: Option<&str>) -> Option<PathBuf> {
         && let Some(parent) = self_exe.parent()
     {
         let p = parent.join("scrcpy-bin").join(&exe);
-        if p.exists() {
+        if p.is_file() {
             return Some(p);
         }
     }
 
     if let Ok(cwd) = std::env::current_dir() {
         let p = cwd.join("scrcpy-bin").join(&exe);
-        if p.exists() {
+        if p.is_file() {
             return Some(p);
         }
     }
@@ -706,7 +713,7 @@ pub fn resolve_binary(name: &str, custom_dir: Option<&str>) -> Option<PathBuf> {
 
 fn which(exe: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|dir| dir.join(exe)).find(|candidate| candidate.exists())
+    std::env::split_paths(&path).map(|dir| dir.join(exe)).find(|candidate| candidate.is_file())
 }
 
 #[cfg(test)]

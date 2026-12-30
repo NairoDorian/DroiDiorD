@@ -71,7 +71,8 @@ pub use events::CoreEvent;
 
 use state::AppState;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
@@ -87,10 +88,29 @@ pub struct Core {
     inner: Arc<Inner>,
 }
 
+/// Non-owning handle for background loops (like `adb track-devices`) so they
+/// do not keep the tokio runtime alive in an `Arc` cycle.
+#[derive(Clone)]
+pub struct WeakCore {
+    inner: Weak<Inner>,
+}
+
+impl WeakCore {
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner.upgrade().is_none_or(|inner| inner.shutting_down.load(Ordering::Acquire))
+    }
+
+    pub fn emit(&self, event: CoreEvent) -> bool {
+        let Some(inner) = self.inner.upgrade() else { return false };
+        inner.events.send(event).is_ok()
+    }
+}
+
 struct Inner {
     runtime: tokio::runtime::Runtime,
     state: AppState,
     events: UnboundedSender<CoreEvent>,
+    shutting_down: AtomicBool,
 }
 
 impl Core {
@@ -103,8 +123,27 @@ impl Core {
             .enable_all()
             .build()?;
         let (events, receiver) = unbounded_channel();
-        let core = Self { inner: Arc::new(Inner { runtime, state: AppState::default(), events }) };
+        let core = Self {
+            inner: Arc::new(Inner {
+                runtime,
+                state: AppState::default(),
+                events,
+                shutting_down: AtomicBool::new(false),
+            }),
+        };
         Ok((core, receiver))
+    }
+
+    pub fn downgrade(&self) -> WeakCore {
+        WeakCore { inner: Arc::downgrade(&self.inner) }
+    }
+
+    pub fn event_sender(&self) -> UnboundedSender<CoreEvent> {
+        self.inner.events.clone()
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner.shutting_down.load(Ordering::Acquire)
     }
 
     /// Run `future` on the core runtime.
@@ -146,6 +185,7 @@ impl Core {
     /// scrcpy front ends), so it is left running; Settings › Diagnostics has
     /// "Restart adb" for when it misbehaves.
     pub fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
         let state = self.state();
         if let Ok(mut sessions) = state.sessions.lock() {
             for (_serial, mut session) in sessions.drain() {
