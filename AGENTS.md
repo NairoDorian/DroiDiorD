@@ -1,10 +1,10 @@
 # Rules for agents working on DroiDiorD
 
-1. **GPUI comes only through `gpui-kit = "=0.13.0"`** (gpui-pre 0.3.16). Never add `gpui` directly
+1. **GPUI comes only through `gpui-kit = "=1.2.0"`** (gpui 0.3.0). Never add `gpui` directly
    and never bump one without the other.
 2. **Never invent a GPUI or gpui-kit API.** Check the real signature in
-   `~/.cargo/registry/src/index.crates.io-*/gpui-pre-0.3.16`, `gpui-component-0.13.0`,
-   `gpui-base-0.13.0` or `gpui-kit-0.13.0` before using it. `../repos/gpui-kit/skills/gpui-kit/`
+   `~/.cargo/registry/src/index.crates.io-*/gpui-0.3.0`, `gpui-component-1.2.0`,
+   `gpui-base-1.2.0` or `gpui-kit-1.2.0` before using it. `../repos/gpui-kit/skills/gpui-kit/`
    holds the kit's own usage guides.
 3. **Layering**: `droidiord-core` and `droidiord-update` never depend on GPUI. Only
    `apps/droidiord` does.

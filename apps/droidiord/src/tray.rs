@@ -15,6 +15,10 @@ pub enum TrayAction {
     ShowHide,
     /// The menu's device at this place in [`TrayState::devices`]: mirror it, or stop.
     Mirror(usize),
+    /// Toggle the dedicated phone microphone stream.
+    ToggleMic,
+    /// Safety exit for Ghost click-through mode on standalone phone windows.
+    ExitGhost,
     Quit,
 }
 
@@ -29,6 +33,7 @@ pub struct TrayDevice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayState {
     pub shown: bool,
+    pub mic_running: bool,
     pub devices: Vec<TrayDevice>,
 }
 
@@ -50,6 +55,9 @@ impl Tray {
         let before = self.shown.as_ref();
         if before.is_none_or(|b| b.shown != state.shown) {
             self.inner.set_shown(state.shown);
+        }
+        if before.is_none_or(|b| b.mic_running != state.mic_running) {
+            self.inner.set_mic_running(state.mic_running);
         }
         if before.is_none_or(|b| b.devices != state.devices) {
             self.inner.set_devices(&state.devices);
@@ -82,18 +90,23 @@ mod imp {
         _icon: TrayIcon,
         show_hide: MenuItem,
         devices: Submenu,
+        mic: CheckMenuItem,
     }
 
     impl Tray {
         pub(super) fn new(title: &str, actions: UnboundedSender<TrayAction>) -> Result<Self, String> {
             let show_hide = MenuItem::with_id("show-hide", "Hide window", true, None);
             let devices = Submenu::with_id("devices", "Mirror", true);
+            let mic = CheckMenuItem::with_id("toggle-mic", "Phone mic stream", true, false, None);
+            let exit_ghost = MenuItem::with_id("exit-ghost", "Exit Ghost mode", true, None);
             let quit = MenuItem::with_id("quit", "Quit", true, None);
             let menu = Menu::with_items(&[
                 &MenuItem::with_id("title", title, false, None),
                 &PredefinedMenuItem::separator(),
                 &show_hide,
                 &devices,
+                &mic,
+                &exit_ghost,
                 &PredefinedMenuItem::separator(),
                 &quit,
             ])
@@ -113,6 +126,8 @@ mod imp {
             MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 let action = match event.id.as_ref() {
                     "show-hide" => TrayAction::ShowHide,
+                    "toggle-mic" => TrayAction::ToggleMic,
+                    "exit-ghost" => TrayAction::ExitGhost,
                     "quit" => TrayAction::Quit,
                     id => match id.strip_prefix("mirror-").and_then(|n| n.parse().ok()) {
                         Some(index) => TrayAction::Mirror(index),
@@ -129,11 +144,15 @@ mod imp {
                 .with_icon(icon)
                 .build()
                 .map_err(|e| format!("the tray icon: {e}"))?;
-            Ok(Self { _icon: icon, show_hide, devices })
+            Ok(Self { _icon: icon, show_hide, devices, mic })
         }
 
         pub(super) fn set_shown(&self, shown: bool) {
             self.show_hide.set_text(if shown { "Hide window" } else { "Show window" });
+        }
+
+        pub(super) fn set_mic_running(&self, running: bool) {
+            self.mic.set_checked(running);
         }
 
         pub(super) fn set_devices(&self, devices: &[TrayDevice]) {
@@ -170,6 +189,7 @@ mod imp {
             Err(format!("the tray icon is Windows-only so far ({})", std::env::consts::OS))
         }
         pub(super) fn set_shown(&self, _shown: bool) {}
+        pub(super) fn set_mic_running(&self, _running: bool) {}
         pub(super) fn set_devices(&self, _devices: &[TrayDevice]) {}
     }
 }
@@ -222,7 +242,7 @@ impl DroidApp {
                 mirroring: self.running.contains(&d.serial),
             })
             .collect();
-        let state = TrayState { shown: self.window_shown, devices };
+        let state = TrayState { shown: self.window_shown, mic_running: self.mic_running, devices };
         if let Some(tray) = &mut self.tray {
             tray.apply(&state);
         }
@@ -267,6 +287,18 @@ impl DroidApp {
                 }
                 self.sync_tray();
             }
+            TrayAction::ToggleMic => {
+                if self.mic_running {
+                    self.stop_mic_stream(window, cx);
+                } else {
+                    self.start_mic_stream(window, cx);
+                }
+                if let Some(tray) = &mut self.tray {
+                    tray.invalidate();
+                }
+                self.sync_tray();
+            }
+            TrayAction::ExitGhost => self.exit_all_ghost_modes(window, cx),
             TrayAction::Quit => {
                 tracing::info!("quit from the tray");
                 cx.quit();

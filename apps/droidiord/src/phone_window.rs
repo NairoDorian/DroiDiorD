@@ -33,6 +33,42 @@ const BAR_HEIGHT: f32 = 40.0;
 const RESIZE_SETTLE: Duration = Duration::from_millis(250);
 /// MediaCodec refuses larger surfaces on many devices (Android-Dex #132/#133).
 const MAX_DISPLAY_SIDE: f32 = 4096.0;
+/// Second virtual touch finger for `Ctrl+Wheel` pinch-to-zoom.
+const POINTER_ID_PINCH_A: u64 = droidiord_mirror::proto::POINTER_ID_GENERIC_FINGER;
+const POINTER_ID_PINCH_B: u64 = droidiord_mirror::proto::POINTER_ID_GENERIC_FINGER - 1;
+const PINCH_IDLE_LIFT: Duration = Duration::from_millis(300);
+const OCR_SCROLL_WINDOW: Duration = Duration::from_secs(30);
+const OPACITY_LEVELS: [u8; 3] = [255, 217, 166];
+
+#[derive(Default)]
+struct PinchState {
+    active: bool,
+    center: (f32, f32),
+    radius: f32,
+    lift_task: Option<Task<()>>,
+}
+
+/// Computes two opposing touch positions centered at `center` (in `0..frame`) separated by `2 * radius`
+/// along a diagonal (gives natural pinch scaling across maps, browsers, and photo apps).
+fn pinch_points(center: (f32, f32), radius: f32, fw: u32, fh: u32) -> (Position, Position) {
+    let min_side = (fw.min(fh) as f32).max(1.0);
+    let r = (radius.clamp(0.04, 0.42) * min_side) * std::f32::consts::FRAC_1_SQRT_2;
+    let max_x = (fw.saturating_sub(1)) as f32;
+    let max_y = (fh.saturating_sub(1)) as f32;
+    let p1 = Position {
+        x: (center.0 - r).clamp(0.0, max_x).round() as i32,
+        y: (center.1 - r).clamp(0.0, max_y).round() as i32,
+        width: fw as u16,
+        height: fh as u16,
+    };
+    let p2 = Position {
+        x: (center.0 + r).clamp(0.0, max_x).round() as i32,
+        y: (center.1 + r).clamp(0.0, max_y).round() as i32,
+        width: fw as u16,
+        height: fh as u16,
+    };
+    (p1, p2)
+}
 
 /// Opens a window that mirrors `options` (the main screen, or one app on a
 /// new virtual display). `client_size` is the initial window content size.
@@ -80,6 +116,10 @@ pub enum PhoneEvent {
     Live(bool),
     /// The virtual display now has this size in device pixels.
     DisplayResized(u16, u16),
+    /// Frame dimensions and rolling 1-second FPS telemetry (zeros when ended).
+    Stats { width: u32, height: u32, fps: u16 },
+    /// A finished touch/key macro ready to be persisted by the root app.
+    MacroSaved(droidiord_core::macros::TouchMacro),
 }
 
 impl gpui_kit::EventEmitter<PhoneEvent> for PhoneWindow {}
@@ -124,6 +164,25 @@ pub struct PhoneWindow {
     shown: bool,
     /// Where the screen was painted last, in window coordinates: input is relative to it.
     origin: Rc<Cell<Point<Pixels>>>,
+    /// Standalone Win32 HWND (for always-on-top and opacity); `None` when embedded in a pane.
+    hwnd: Option<isize>,
+    always_on_top: bool,
+    opacity: u8,
+    ghost: bool,
+    screen_off: bool,
+    muted: bool,
+    fps: u16,
+    fps_frames: u32,
+    fps_window_start: std::time::Instant,
+    ocr_last: Option<(String, std::time::Instant)>,
+    pinch: PinchState,
+    keymap: Option<droidiord_core::keymap::KeymapEngine>,
+    keymap_index: Option<usize>,
+    macro_recorder: Option<droidiord_core::macros::MacroRecorder>,
+    last_macro: Option<droidiord_core::macros::TouchMacro>,
+    macro_cancel: Arc<AtomicBool>,
+    macro_playing: bool,
+    macro_task: Option<Task<()>>,
     focus: FocusHandle,
     resize_task: Option<Task<()>>,
     session_task: Option<Task<()>>,
@@ -176,6 +235,15 @@ impl PhoneWindow {
                 let _ = window.drop_image(old);
             }
         });
+        let hwnd = if embedded.is_none() {
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            match window.window_handle().map(|h| h.as_raw()) {
+                Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut this = Self {
             title,
             core,
@@ -193,6 +261,24 @@ impl PhoneWindow {
             embedded,
             shown: true,
             origin: Rc::new(Cell::new(Point::default())),
+            hwnd,
+            always_on_top: false,
+            opacity: u8::MAX,
+            ghost: false,
+            screen_off: false,
+            muted: false,
+            fps: 0,
+            fps_frames: 0,
+            fps_window_start: std::time::Instant::now(),
+            ocr_last: None,
+            pinch: PinchState::default(),
+            keymap: None,
+            keymap_index: None,
+            macro_recorder: None,
+            last_macro: None,
+            macro_cancel: Arc::new(AtomicBool::new(false)),
+            macro_playing: false,
+            macro_task: None,
             focus,
             resize_task: None,
             session_task: None,
@@ -227,9 +313,14 @@ impl PhoneWindow {
             let _ = window.drop_image(old);
         }
         self.frame_size = (0, 0);
+        self.fps = 0;
+        self.fps_frames = 0;
+        self.fps_window_start = std::time::Instant::now();
+        self.screen_off = false;
         self.status = "Reconnecting…".into();
         self.set_title(window, None);
         self.connect(window, cx);
+        cx.emit(PhoneEvent::Stats { width: 0, height: 0, fps: 0 });
         cx.emit(PhoneEvent::Live(true));
         cx.notify();
     }
@@ -306,11 +397,23 @@ impl PhoneWindow {
                     let _ = window.drop_image(old);
                 }
                 let first = self.frame_size == (0, 0);
-                if !first && self.frame_size != (w, h) {
+                let size_changed = !first && self.frame_size != (w, h);
+                if size_changed {
                     // End any active touch before frame dimensions change (old coordinates would be dropped).
                     self.end_touch();
                 }
                 self.frame_size = (w, h);
+                self.fps_frames += 1;
+                let elapsed = self.fps_window_start.elapsed();
+                if elapsed >= Duration::from_secs(1) {
+                    let secs = elapsed.as_secs_f32().max(0.001);
+                    self.fps = (self.fps_frames as f32 / secs).round().clamp(0.0, 999.0) as u16;
+                    self.fps_frames = 0;
+                    self.fps_window_start = std::time::Instant::now();
+                    cx.emit(PhoneEvent::Stats { width: w, height: h, fps: self.fps });
+                } else if first || size_changed {
+                    cx.emit(PhoneEvent::Stats { width: w, height: h, fps: self.fps });
+                }
                 self.status.clear();
                 if first {
                     // A resize made while connecting was held back until now.
@@ -328,7 +431,10 @@ impl PhoneWindow {
                 self.handle = None;
                 self.resize_task = None;
                 self.ended = true;
+                self.fps = 0;
+                self.fps_frames = 0;
                 self.set_title(window, Some("disconnected"));
+                cx.emit(PhoneEvent::Stats { width: 0, height: 0, fps: 0 });
                 cx.emit(PhoneEvent::Live(false));
             }
         }
@@ -489,6 +595,16 @@ impl PhoneWindow {
                     self.pressed = Some(position);
                     self.is_pressed.set(true);
                     self.touch(action::DOWN, position, button::PRIMARY, button::PRIMARY);
+                    if let Some(rec) = &mut self.macro_recorder {
+                        rec.record_touch(
+                            action::DOWN,
+                            position.x,
+                            position.y,
+                            self.frame_size.0,
+                            self.frame_size.1,
+                            std::time::Instant::now(),
+                        );
+                    }
                 }
             }
             _ => {}
@@ -516,6 +632,16 @@ impl PhoneWindow {
         if let Some(position) = self.device_position(event.position, window) {
             self.pressed = Some(position);
             self.touch(action::MOVE, position, 0, button::PRIMARY);
+            if let Some(rec) = &mut self.macro_recorder {
+                rec.record_touch(
+                    action::MOVE,
+                    position.x,
+                    position.y,
+                    self.frame_size.0,
+                    self.frame_size.1,
+                    std::time::Instant::now(),
+                );
+            }
         }
     }
 
@@ -531,18 +657,67 @@ impl PhoneWindow {
             position.y = position.y.clamp(0, fh as i32 - 1);
         }
         self.touch(action::UP, position, button::PRIMARY, 0);
+        if let Some(rec) = &mut self.macro_recorder {
+            rec.record_touch(
+                action::UP,
+                position.x,
+                position.y,
+                self.frame_size.0,
+                self.frame_size.1,
+                std::time::Instant::now(),
+            );
+        }
         true
     }
 
-    /// Release any held touch or keys (on focus loss, hide, minimize, or disconnect).
+    /// Release any held touch, pinch, keymap fingers, or keys (on focus loss, hide, minimize, or disconnect).
     pub fn release_input(&mut self) -> bool {
         let mut changed = self.end_touch();
+        changed |= self.end_pinch();
+        if self.macro_playing {
+            self.macro_cancel.store(true, Ordering::Release);
+            self.macro_task = None;
+            self.macro_playing = false;
+            changed = true;
+        }
+        if let Some(engine) = &mut self.keymap {
+            let released = engine.release_all();
+            if !released.is_empty() {
+                changed = true;
+                for op in released {
+                    self.emit_keymap_touch(&op);
+                }
+            }
+        }
         let keys: Vec<u32> = self.pressed_keys.drain().collect();
         for code in keys {
             changed = true;
             self.send(ControlMsg::InjectKeycode { action: action::UP, keycode: code, repeat: 0, metastate: 0 });
         }
         changed
+    }
+
+    fn end_pinch(&mut self) -> bool {
+        self.pinch.lift_task = None;
+        if !self.pinch.active {
+            return false;
+        }
+        self.pinch.active = false;
+        let (fw, fh) = self.frame_size;
+        if fw > 0 && fh > 0 {
+            let (p1, p2) = pinch_points(self.pinch.center, self.pinch.radius, fw, fh);
+            for (ptr, pos) in [(POINTER_ID_PINCH_A, p1), (POINTER_ID_PINCH_B, p2)] {
+                self.send(ControlMsg::InjectTouch {
+                    action: action::UP,
+                    pointer_id: ptr,
+                    position: pos,
+                    pressure: 0.0,
+                    action_button: 0,
+                    buttons: 0,
+                });
+            }
+        }
+        true
     }
 
     /// Window-level move/up listeners: a drag that leaves the video (over the
@@ -573,7 +748,7 @@ impl PhoneWindow {
         .size_0()
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, _: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(position) = self.device_position(event.position, window) else { return };
         // On Windows GPUI multiplies wheel lines by SPI_GETWHEELSCROLLLINES (default 3)
         // and negates horizontal wheel for content scrolling; normalize to scrcpy notches.
@@ -587,15 +762,92 @@ impl PhoneWindow {
                 ((hx / 40.0).clamp(-8.0, 8.0), (f32::from(pixels.y) / 40.0).clamp(-8.0, 8.0))
             }
         };
+        if event.modifiers.control && v != 0.0 {
+            let (fw, fh) = self.frame_size;
+            if fw == 0 || fh == 0 {
+                return;
+            }
+            let delta = (v * 0.06).clamp(-0.18, 0.18);
+            if !self.pinch.active {
+                self.pinch.active = true;
+                self.pinch.center = (position.x as f32, position.y as f32);
+                self.pinch.radius = if delta > 0.0 { 0.12 } else { 0.32 };
+                let (p1, p2) = pinch_points(self.pinch.center, self.pinch.radius, fw, fh);
+                for (ptr, pos) in [(POINTER_ID_PINCH_A, p1), (POINTER_ID_PINCH_B, p2)] {
+                    self.send(ControlMsg::InjectTouch {
+                        action: action::DOWN,
+                        pointer_id: ptr,
+                        position: pos,
+                        pressure: 1.0,
+                        action_button: 0,
+                        buttons: 0,
+                    });
+                }
+            }
+            self.pinch.radius = (self.pinch.radius + delta).clamp(0.05, 0.40);
+            let (p1, p2) = pinch_points(self.pinch.center, self.pinch.radius, fw, fh);
+            for (ptr, pos) in [(POINTER_ID_PINCH_A, p1), (POINTER_ID_PINCH_B, p2)] {
+                self.send(ControlMsg::InjectTouch {
+                    action: action::MOVE,
+                    pointer_id: ptr,
+                    position: pos,
+                    pressure: 1.0,
+                    action_button: 0,
+                    buttons: 0,
+                });
+            }
+            self.pinch.lift_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PINCH_IDLE_LIFT).await;
+                let _ = this.update(cx, |view, _| {
+                    view.end_pinch();
+                });
+            }));
+            cx.stop_propagation();
+            return;
+        }
         let buttons = if self.pressed.is_some() { button::PRIMARY } else { 0 };
         if h != 0.0 || v != 0.0 {
             self.send(ControlMsg::InjectScroll { position, hscroll: h, vscroll: v, buttons });
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let m = &stroke.modifiers;
+        // Alt+C: in-process OCR copy (with scroll-stitching); Alt+R: reset scroll buffer.
+        if m.alt && !m.control && !m.platform && stroke.key.eq_ignore_ascii_case("c") {
+            self.trigger_ocr_copy(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if m.alt && !m.control && !m.platform && stroke.key.eq_ignore_ascii_case("r") {
+            self.reset_ocr_buffer();
+            cx.stop_propagation();
+            return;
+        }
+        if m.alt && !m.control && !m.platform && stroke.key.eq_ignore_ascii_case("k") {
+            let _ = self.cycle_keymap(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !m.control && !m.alt && !m.platform && self.keymap.is_some() {
+            let result = self
+                .keymap
+                .as_mut()
+                .map(|eng| eng.on_key_down(&stroke.key))
+                .unwrap_or(droidiord_core::keymap::KeymapDown::NotBound);
+            if let droidiord_core::keymap::KeymapDown::Consumed { touches, swipe } = result {
+                for op in touches {
+                    self.emit_keymap_touch(&op);
+                }
+                if let Some(swipe) = swipe {
+                    self.run_keymap_swipe(swipe, window, cx);
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
         // PC -> Device clipboard paste on Ctrl+V (without Alt/Win).
         if m.control
             && !m.alt
@@ -633,6 +885,17 @@ impl PhoneWindow {
     fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let m = &stroke.modifiers;
+        if let Some(eng) = &mut self.keymap {
+            let ups = eng.on_key_up(&stroke.key);
+            if !ups.is_empty() {
+                for op in ups {
+                    self.emit_keymap_touch(&op);
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
         if let Some((code, implied_shift)) = keys::android_keycode_shifted(&stroke.key)
             && self.pressed_keys.remove(&code)
         {
@@ -642,10 +905,253 @@ impl PhoneWindow {
         }
     }
 
-    pub fn key_tap(&self, code: u32) {
+    pub fn key_tap(&mut self, code: u32) {
+        if let Some(rec) = &mut self.macro_recorder {
+            rec.record_key(code, std::time::Instant::now());
+        }
         for action in [action::DOWN, action::UP] {
             self.send(ControlMsg::InjectKeycode { action, keycode: code, repeat: 0, metastate: 0 });
         }
+    }
+
+    pub fn scan_file(&self, remote_path: String) {
+        self.send(ControlMsg::ScanFile(remote_path));
+    }
+
+    fn emit_keymap_touch(&self, op: &droidiord_core::keymap::TouchOp) {
+        let (fw, fh) = self.frame_size;
+        if fw == 0 || fh == 0 {
+            return;
+        }
+        let max_x = fw.saturating_sub(1) as f32;
+        let max_y = fh.saturating_sub(1) as f32;
+        let position = Position {
+            x: (op.nx.clamp(0.0, 1.0) * max_x).round() as i32,
+            y: (op.ny.clamp(0.0, 1.0) * max_y).round() as i32,
+            width: fw as u16,
+            height: fh as u16,
+        };
+        let pressure = if op.action == action::UP { 0.0 } else { 1.0 };
+        self.send(ControlMsg::InjectTouch {
+            action: op.action,
+            pointer_id: op.pointer_id,
+            position,
+            pressure,
+            action_button: 0,
+            buttons: 0,
+        });
+    }
+
+    fn run_keymap_swipe(&self, swipe: droidiord_core::keymap::SwipeOp, window: &mut Window, cx: &mut Context<Self>) {
+        let step_ms = (swipe.duration_ms.max(40) / 7).max(6);
+        cx.spawn_in(window, async move |this, cx| {
+            for step in 0..=7u32 {
+                let t = step as f32 / 7.0;
+                let op = droidiord_core::keymap::TouchOp {
+                    action: match step {
+                        0 => action::DOWN,
+                        7 => action::UP,
+                        _ => action::MOVE,
+                    },
+                    pointer_id: swipe.pointer_id,
+                    nx: swipe.x1 + (swipe.x2 - swipe.x1) * t,
+                    ny: swipe.y1 + (swipe.y2 - swipe.y1) * t,
+                };
+                if this.update(cx, |view, _| view.emit_keymap_touch(&op)).is_err() {
+                    break;
+                }
+                if step < 7 {
+                    cx.background_executor().timer(Duration::from_millis(step_ms as u64)).await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Cycles the gaming keymapper overlay: Off → MOBA → FPS → Platformer → Off.
+    pub fn cycle_keymap(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        if let Some(eng) = &mut self.keymap {
+            for op in eng.release_all() {
+                self.emit_keymap_touch(&op);
+            }
+        }
+        let profiles = droidiord_core::keymap::builtin_profiles();
+        let next = match self.keymap_index {
+            None => (!profiles.is_empty()).then_some(0),
+            Some(i) if i + 1 < profiles.len() => Some(i + 1),
+            Some(_) => None,
+        };
+        self.keymap_index = next;
+        let active_name = next.and_then(|i| profiles.get(i).cloned()).map(|p| {
+            let name = p.name.clone();
+            self.keymap = Some(droidiord_core::keymap::KeymapEngine::new(p));
+            name
+        });
+        if active_name.is_none() {
+            self.keymap = None;
+        }
+        cx.notify();
+        active_name
+    }
+
+    pub fn toggle_macro_record(&mut self, cx: &mut Context<Self>) {
+        if let Some(rec) = self.macro_recorder.take() {
+            let label = format!("{} macro", self.title);
+            if let Some(m) = rec.finish(label) {
+                self.last_macro = Some(m.clone());
+                cx.emit(PhoneEvent::MacroSaved(m));
+            }
+        } else {
+            self.macro_recorder = Some(droidiord_core::macros::MacroRecorder::new());
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_macro_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.macro_playing {
+            self.macro_cancel.store(true, Ordering::Release);
+            self.macro_task = None;
+            self.macro_playing = false;
+            cx.notify();
+            return;
+        }
+        let Some(m) = self.last_macro.clone() else { return };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.macro_cancel = cancel.clone();
+        self.macro_playing = true;
+        self.macro_task = Some(cx.spawn_in(window, async move |this, cx| {
+            for step in m.steps {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                if step.delay_ms > 0 {
+                    cx.background_executor().timer(Duration::from_millis(u64::from(step.delay_ms))).await;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let ok = this
+                    .update(cx, |view, _| {
+                        let (fw, fh) = view.frame_size;
+                        match step.event {
+                            droidiord_core::macros::MacroEvent::Key { keycode } => {
+                                for act in [action::DOWN, action::UP] {
+                                    view.send(ControlMsg::InjectKeycode {
+                                        action: act,
+                                        keycode,
+                                        repeat: 0,
+                                        metastate: 0,
+                                    });
+                                }
+                            }
+                            droidiord_core::macros::MacroEvent::Touch { action: act, nx, ny } => {
+                                if fw > 0 && fh > 0 {
+                                    let pos = Position {
+                                        x: (nx.clamp(0.0, 1.0) * fw.saturating_sub(1) as f32).round() as i32,
+                                        y: (ny.clamp(0.0, 1.0) * fh.saturating_sub(1) as f32).round() as i32,
+                                        width: fw as u16,
+                                        height: fh as u16,
+                                    };
+                                    let buttons = if act == action::UP { 0 } else { button::PRIMARY };
+                                    let action_button = if act == action::MOVE { 0 } else { button::PRIMARY };
+                                    view.touch(act, pos, action_button, buttons);
+                                }
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |view, cx| {
+                view.macro_playing = false;
+                view.macro_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn render_keymap_overlay(&self, sw: f32, sh: f32) -> Option<gpui_kit::AnyElement> {
+        let engine = self.keymap.as_ref()?;
+        let (fw, fh) = (self.frame_size.0.max(1) as f32, self.frame_size.1.max(1) as f32);
+        let fit = (sw / fw).min(sh / fh);
+        let (vw, vh) = (fw * fit, fh * fit);
+        let (ox, oy) = ((sw - vw) * 0.5, (sh - vh) * 0.5);
+        let active_bg = gpui_kit::Hsla { h: 0.52, s: 0.9, l: 0.5, a: 0.45 };
+        let idle_bg = gpui_kit::Hsla { h: 0.0, s: 0.0, l: 0.05, a: 0.52 };
+        let border = gpui_kit::Hsla { h: 0.52, s: 0.85, l: 0.65, a: 0.65 };
+
+        let mut layer = div().absolute().top_0().left_0().size_full().child(
+            div()
+                .absolute()
+                .top(px(8.0))
+                .right(px(8.0))
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .bg(gpui_kit::Hsla { h: 0.55, s: 0.65, l: 0.22, a: 0.88 })
+                .text_xs()
+                .text_color(gpui_kit::white())
+                .child(format!("Keymap: {} (Alt+K)", engine.profile().name)),
+        );
+        for binding in &engine.profile().bindings {
+            match &binding.action {
+                droidiord_core::keymap::KeyAction::Tap { key, x, y }
+                | droidiord_core::keymap::KeyAction::Swipe { key, x1: x, y1: y, .. } => {
+                    let held = engine.is_key_held(key);
+                    let px_x = ox + x * vw - 18.0;
+                    let px_y = oy + y * vh - 14.0;
+                    let text = if key == "space" { "SPC".to_string() } else { key.to_ascii_uppercase() };
+                    layer = layer.child(
+                        div()
+                            .absolute()
+                            .left(px(px_x))
+                            .top(px(px_y))
+                            .min_w(px(36.0))
+                            .h(px(28.0))
+                            .px_1p5()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(border)
+                            .bg(if held { active_bg } else { idle_bg })
+                            .text_xs()
+                            .text_color(gpui_kit::white())
+                            .child(text),
+                    );
+                }
+                droidiord_core::keymap::KeyAction::Joystick { up, down, left, right, cx: jx, cy: jy, radius } => {
+                    let side = (radius * vw.min(vh) * 2.0).max(56.0);
+                    let held = engine.is_key_held(up)
+                        || engine.is_key_held(down)
+                        || engine.is_key_held(left)
+                        || engine.is_key_held(right);
+                    layer = layer.child(
+                        div()
+                            .absolute()
+                            .left(px(ox + jx * vw - side * 0.5))
+                            .top(px(oy + jy * vh - side * 0.5))
+                            .w(px(side))
+                            .h(px(side))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(border)
+                            .bg(if held { active_bg } else { idle_bg })
+                            .text_xs()
+                            .text_color(gpui_kit::white())
+                            .child("WASD"),
+                    );
+                }
+            }
+        }
+        Some(layer.into_any_element())
     }
 
     pub fn reset_video(&self) {
@@ -658,6 +1164,122 @@ impl PhoneWindow {
 
     pub fn expand_notifications(&self) {
         self.send(ControlMsg::ExpandNotificationPanel);
+    }
+
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        if let Some(h) = &self.handle {
+            h.set_muted(self.muted);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_screen_power(&mut self, cx: &mut Context<Self>) {
+        self.screen_off = !self.screen_off;
+        self.send(ControlMsg::SetDisplayPower { on: !self.screen_off });
+        cx.notify();
+    }
+
+    pub fn toggle_always_on_top(&mut self, cx: &mut Context<Self>) {
+        let Some(hwnd) = self.hwnd else { return };
+        self.always_on_top = !self.always_on_top;
+        let on = self.always_on_top;
+        // AGENTS.md rule 6: never run Win32 window calls inside a GPUI update closure.
+        self.core.spawn_blocking(move || {
+            let _ = droidiord_core::dex_wm::set_always_on_top(hwnd, on);
+        });
+        cx.notify();
+    }
+
+    pub fn cycle_opacity(&mut self, cx: &mut Context<Self>) {
+        let Some(hwnd) = self.hwnd else { return };
+        let idx = OPACITY_LEVELS.iter().position(|&v| v == self.opacity).unwrap_or(0);
+        self.opacity = OPACITY_LEVELS[(idx + 1) % OPACITY_LEVELS.len()];
+        if self.ghost {
+            let alpha = self.opacity.clamp(60, 235);
+            let restore_topmost = self.always_on_top;
+            self.core.spawn_blocking(move || {
+                let _ = droidiord_core::dex_wm::set_click_through(hwnd, true, alpha, restore_topmost);
+            });
+        } else {
+            let alpha = self.opacity;
+            self.core.spawn_blocking(move || {
+                let _ = droidiord_core::dex_wm::set_opacity(hwnd, alpha);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Toggles click-through Ghost mode on a standalone window (`WS_EX_LAYERED | WS_EX_TRANSPARENT`).
+    /// Returns `true` when the state changed.
+    pub fn set_ghost(&mut self, on: bool, cx: &mut Context<Self>) -> bool {
+        let Some(hwnd) = self.hwnd else { return false };
+        if self.ghost == on {
+            return false;
+        }
+        self.ghost = on;
+        if on {
+            self.release_input();
+        }
+        let target_alpha = if on { if self.opacity == u8::MAX { 178 } else { self.opacity } } else { self.opacity };
+        let restore_topmost = self.always_on_top;
+        // AGENTS.md rule 6: never run Win32 window calls inside a GPUI update closure.
+        self.core.spawn_blocking(move || {
+            let _ = droidiord_core::dex_wm::set_click_through(hwnd, on, target_alpha, restore_topmost);
+        });
+        cx.notify();
+        true
+    }
+
+    pub fn reset_ocr_buffer(&mut self) {
+        self.ocr_last = None;
+    }
+
+    /// Runs WinRT OCR on the current frame off the UI thread (zero per-frame overhead).
+    pub fn ocr_frame_async(&self) -> Option<tokio::task::JoinHandle<std::result::Result<String, String>>> {
+        let image = self.image.as_ref()?;
+        let (w, h) = self.frame_size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let bytes = image.as_bytes(0)?;
+        if bytes.len() != (w * h * 4) as usize {
+            return None;
+        }
+        let bgra = bytes.to_vec();
+        Some(
+            self.core
+                .spawn_blocking(move || droidiord_core::ocr::recognize_bgra(&bgra, w, h).map_err(|e| e.to_string())),
+        )
+    }
+
+    /// Merges newly recognized OCR text with the previous capture if within [`OCR_SCROLL_WINDOW`].
+    pub fn apply_ocr_text(&mut self, fresh: String, cx: &mut Context<Self>) -> String {
+        let now = std::time::Instant::now();
+        let merged = match &self.ocr_last {
+            Some((prev, at)) if now.duration_since(*at) <= OCR_SCROLL_WINDOW => {
+                droidiord_core::ocr::merge_scroll_ocr(prev, &fresh)
+            }
+            _ => fresh,
+        };
+        if !merged.trim().is_empty() {
+            self.ocr_last = Some((merged.clone(), now));
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(merged.clone()));
+        }
+        merged
+    }
+
+    fn trigger_ocr_copy(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.ocr_frame_async() else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(text)) = job.await {
+                let _ = this.update(cx, |view, cx| {
+                    let merged = view.apply_ocr_text(text, cx);
+                    tracing::info!("OCR copied {} chars to clipboard", merged.len());
+                });
+            }
+        })
+        .detach();
     }
 
     /// Saves the currently displayed frame as a PNG in `Pictures/<brand>/` off the UI thread.
@@ -687,6 +1309,82 @@ impl PhoneWindow {
             buf.save(&path).map_err(|e| e.to_string())?;
             Ok(path)
         }))
+    }
+
+    fn render_bar_window_controls(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        use gpui_kit::assets::IconName;
+        let sep = || div().w(px(1.0)).h(px(16.0)).mx_1().bg(gpui_kit::Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.16 });
+        h_flex()
+            .gap_1()
+            .when(self.options.audio, |el| {
+                el.child(
+                    Button::new("win-mute")
+                        .ghost()
+                        .small()
+                        .icon(if self.muted { IconName::VolumeX } else { IconName::Volume2 })
+                        .tooltip(if self.muted { "Unmute audio" } else { "Mute audio" })
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_mute(cx))),
+                )
+            })
+            .when(self.embedded.is_none() && self.hwnd.is_some(), |el| {
+                el.child(sep())
+                    .child(
+                        Button::new("win-pin")
+                            .ghost()
+                            .small()
+                            .icon(if self.always_on_top { IconName::PinOff } else { IconName::Pin })
+                            .tooltip(if self.always_on_top {
+                                "Unpin window from top"
+                            } else {
+                                "Keep window always on top"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| view.toggle_always_on_top(cx))),
+                    )
+                    .child(
+                        Button::new("win-opacity")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Contrast)
+                            .tooltip("Cycle window opacity (100% / 85% / 65%)")
+                            .on_click(cx.listener(|view, _, _, cx| view.cycle_opacity(cx))),
+                    )
+                    .child(
+                        Button::new("win-ghost")
+                            .ghost()
+                            .small()
+                            .toggled(self.ghost)
+                            .icon(IconName::Ghost)
+                            .tooltip("Ghost click-through mode (Ctrl+Alt+Shift+G or tray to exit)")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let next = !view.ghost;
+                                view.set_ghost(next, cx);
+                            })),
+                    )
+            })
+            .child(
+                Button::new("reset-video")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Reset video stream")
+                    .on_click(cx.listener(|view, _, _, _| view.reset_video())),
+            )
+            .when(self.frame_size.0 > 0, |el| {
+                let (w, h) = self.frame_size;
+                let text = if self.fps > 0 { format!("{w}×{h} · {} fps", self.fps) } else { format!("{w}×{h}") };
+                el.child(
+                    div()
+                        .ml_2()
+                        .px_1p5()
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(gpui_kit::Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.08 })
+                        .text_xs()
+                        .text_color(gpui_kit::Hsla { h: 0.0, s: 0.0, l: 0.78, a: 1.0 })
+                        .child(text),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -752,12 +1450,65 @@ impl PhoneWindow {
                     .on_click(cx.listener(|view, _, _, _| view.expand_notifications())),
             )
             .child(
-                Button::new("reset-video")
+                Button::new("win-ocr")
                     .ghost()
                     .small()
-                    .icon(IconName::RefreshCw)
-                    .tooltip("Reset video stream")
-                    .on_click(cx.listener(|view, _, _, _| view.reset_video())),
+                    .icon(IconName::ScanText)
+                    .tooltip("Copy screen text with OCR (Alt+C; Alt+R resets scroll merge)")
+                    .on_click(cx.listener(|view, _, window, cx| view.trigger_ocr_copy(window, cx))),
+            )
+            .child(self.render_bar_tools(cx))
+            .child(self.render_bar_window_controls(cx))
+    }
+
+    fn render_bar_tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use gpui_kit::assets::IconName;
+        h_flex()
+            .gap_1()
+            .child(
+                Button::new("win-keymap")
+                    .ghost()
+                    .small()
+                    .toggled(self.keymap.is_some())
+                    .icon(IconName::Gamepad2)
+                    .tooltip("Cycle gaming keymap (Alt+K): Off / MOBA / FPS / Platformer")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        let _ = view.cycle_keymap(cx);
+                    })),
+            )
+            .child(
+                Button::new("win-macro-rec")
+                    .ghost()
+                    .small()
+                    .toggled(self.macro_recorder.is_some())
+                    .icon(IconName::CircleDot)
+                    .tooltip(if self.macro_recorder.is_some() {
+                        "Stop & save touch macro"
+                    } else {
+                        "Record touch & key macro"
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_macro_record(cx))),
+            )
+            .child(
+                Button::new("win-macro-play")
+                    .ghost()
+                    .small()
+                    .toggled(self.macro_playing)
+                    .icon(IconName::Repeat)
+                    .tooltip(if self.macro_playing { "Stop macro replay" } else { "Replay last recorded macro" })
+                    .on_click(cx.listener(|view, _, window, cx| view.toggle_macro_replay(window, cx))),
+            )
+            .child(
+                Button::new("win-screen-off")
+                    .ghost()
+                    .small()
+                    .icon(if self.screen_off { IconName::Eye } else { IconName::MonitorOff })
+                    .tooltip(if self.screen_off {
+                        "Turn phone screen on"
+                    } else {
+                        "Turn phone screen off (keep mirroring)"
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_screen_power(cx))),
             )
     }
 }
@@ -781,6 +1532,37 @@ impl Render for PhoneWindow {
                     .left_0()
                     .size_full(),
             )
+            .when(self.ghost, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .left(px(8.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .bg(gpui_kit::Hsla { h: 0.58, s: 0.65, l: 0.25, a: 0.9 })
+                        .text_xs()
+                        .text_color(gpui_kit::white())
+                        .child("Ghost mode (click-through) · Ctrl+Alt+Shift+G to exit"),
+                )
+            })
+            .when_some(self.macro_recorder.as_ref().map(|r| r.len()), |el, steps| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(if self.ghost { 38.0 } else { 8.0 }))
+                        .left(px(8.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .bg(gpui_kit::Hsla { h: 0.0, s: 0.78, l: 0.38, a: 0.92 })
+                        .text_xs()
+                        .text_color(gpui_kit::white())
+                        .child(format!("● REC macro ({steps} steps)")),
+                )
+            })
+            .children(self.render_keymap_overlay(sw, sh))
             .bg(gpui_kit::black())
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
@@ -879,9 +1661,18 @@ impl crate::app::DroidApp {
             return;
         }
         let title = format!("{} — {}", self.device_label(&serial), brand::NAME);
-        let options = MirrorOptions { serial: serial.clone(), max_size: 1920, stay_awake: true, ..Default::default() };
+        let audio = !self.has_audio_for(&serial);
+        let options =
+            MirrorOptions { serial: serial.clone(), max_size: 1920, stay_awake: true, audio, ..Default::default() };
         let label = self.device_label(&serial);
         self.open_registered(options, title, (420.0, 880.0), label, cx);
+    }
+
+    /// True if any live built-in window, desktop pane, or scrcpy DeX window already holds audio for `serial`.
+    pub(crate) fn has_audio_for(&self, serial: &str) -> bool {
+        self.app_windows.iter().any(|w| w.serial == serial && w.live)
+            || self.desk.panes.iter().any(|p| p.serial == serial && p.live)
+            || self.dex_windows.iter().any(|w| w.serial == serial)
     }
 
     /// Opens `package` on its own virtual display, shown in an app window that
@@ -923,12 +1714,14 @@ impl crate::app::DroidApp {
         // Window in logical pixels so the display is w × h device pixels.
         let client = (w as f32 / scale, h as f32 / scale);
         let (bit_rate, max_fps) = self.shell.stream();
+        let audio = !self.has_audio_for(&serial);
         let options = MirrorOptions {
             serial,
             video_bit_rate: Some(bit_rate),
             max_fps: max_fps.map(|f| f.min(u16::MAX as u32) as u16),
             new_display: Some(format!("{w}x{h}/{dpi}")),
             start_app: Some(if force_stop { format!("+{package}") } else { package }),
+            audio,
             ..Default::default()
         };
         Some((options, client))
@@ -973,6 +1766,11 @@ impl crate::app::DroidApp {
                     let _ = app.store.set_app_size(&size_serial, package, u32::from(*w), u32::from(*h));
                 }
             }
+            PhoneEvent::Stats { .. } => {}
+            PhoneEvent::MacroSaved(m) => {
+                app.save_macro(m.clone());
+                cx.notify();
+            }
         });
         let closed = cx.observe_release(&view, move |app, _, cx| {
             app.app_windows.retain(|w| w.handle != handle);
@@ -1011,5 +1809,16 @@ mod tests {
     fn display_size_is_aligned_and_capped() {
         assert_eq!(display_size(1001.0, 5000.0), (1000, 4096));
         assert_eq!(display_size(10.0, 333.0), (320, 328));
+    }
+
+    #[test]
+    fn pinch_points_stay_symmetric_and_in_bounds() {
+        let (p1, p2) = pinch_points((500.0, 500.0), 0.2, 1000, 1000);
+        assert!(p1.x < 500 && p2.x > 500);
+        assert!(p1.y < 500 && p2.y > 500);
+        assert_eq!((p1.x + p2.x, p1.y + p2.y), (1000, 1000));
+        let (c1, c2) = pinch_points((0.0, 0.0), 0.4, 100, 100);
+        assert_eq!((c1.x, c1.y), (0, 0));
+        assert!(c2.x <= 99 && c2.y <= 99);
     }
 }

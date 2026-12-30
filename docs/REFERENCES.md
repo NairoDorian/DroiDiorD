@@ -217,3 +217,18 @@ scrcpyt, tv-remote, zedis. Scrcpy-Manager-UI fails: the GitHub repository is gon
 | Winlauncer | Freeform `setLaunchBounds` from a launcher (`AppRepo.kt:249`); task view thumbnails. |
 | appbridge-usb | Smallest Windows "open phone app as window" wrapper (`AppBridgeForm.cs:594-599`). |
 | plugcam | Phone camera/mic as PC webcam over scrcpy with no phone app (`README.md:8-9`). |
+
+## Round 4 (2026-12-30) — Nov–Dec 2026 Android & iPhone Deep Survey
+
+Audited 30+ recently pushed or newly created Android desktop/DeX, `scrcpy` (`v5.0.1` → `v5.2`),
+multi-device, audio/camera, OCR, MCP, and iPhone/iOS (`iOS 27+` CoreDevice `displayservice` /
+`UniversalHID` / AirPlay 2) repositories via `gh api` across real source trees and manifests.
+Full source-cited report and adoption matrix:
+[`docs/research/DEC-2026-ECOSYSTEM-SURVEY.md`](research/DEC-2026-ECOSYSTEM-SURVEY.md).
+
+## Windows Virtual Microphone & Audio Routing (2026-12-30)
+
+| Project | How it informed DroiDiorD |
+|---|---|
+| [`eiz/SynchronousAudioRouter`](https://github.com/eiz/SynchronousAudioRouter) (v0.14.0, Dec 2026) | Optional user-installed Windows kernel driver (`SynchronousAudioRouter.sys`). As of `v0.14.0`, the kernel driver is rewritten in Rust (MIT) and **WHCP-signed** (Secure Boot compatible, no test signing required, Windows 10 2004+ / 11), published with official `SHA256SUMS.txt` and `REQUIREADMINUSER=Any` MSI property. DroiDiorD downloads/verifies the official MSI on demand via `msiexec`, detects installed versions via the Uninstall registry, and speaks the public user-mode IOCTL interface (`SAR_SEND_FORMAT_CHANGE_EVENT` removed in v0.14.0). |
+| `Micpy` | Reference design for the Windows virtual microphone workflow: 4 latency presets (`10ms RAW`, `25ms Game`, `50ms Bal`, `120ms Hi-Fi`), all 11 `scrcpy --audio-source` modes, codec/buffer/bitrate tuning (`--audio-bit-rate` omitted for `raw`/`flac`), `--no-window` / `--require-audio` / `--stay-awake` / `--turn-screen-off` / `--audio-dup` / `--power-off-on-close` / `--record`, WinRT `AudioPolicyConfig` + registry per-app routing, WASAPI `ISimpleAudioVolume` volume/mute, and live virtual mic renaming. |

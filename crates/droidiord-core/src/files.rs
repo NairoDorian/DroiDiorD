@@ -99,6 +99,41 @@ pub fn sanitize_local_filename(raw: &str) -> String {
     if is_reserved { format!("_{cleaned}") } else { cleaned }
 }
 
+/// Returns `true` for image, video, or audio filenames that Android's MediaStore indexes.
+pub fn is_media_filename(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some(
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "heic"
+                | "bmp"
+                | "mp4"
+                | "mkv"
+                | "webm"
+                | "mov"
+                | "mp3"
+                | "wav"
+                | "flac"
+                | "ogg"
+                | "m4a"
+                | "aac"
+                | "opus"
+        )
+    )
+}
+
+/// Triggers Android's media scanner for a pushed file when no scrcpy control socket is open.
+pub async fn scan_media_file(serial: &str, remote_path: &str) -> Result<()> {
+    let uri = format!("file://{remote_path}");
+    let command = format!("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {}", sh_quote(&uri));
+    crate::device::run_shell(serial, &command).await.map(drop)
+}
+
 /// Copies `remote` (a file or a whole folder) into `local_dir` with `adb pull`.
 /// Never overwrites: a taken name becomes `name (1).ext`. Returns the local path.
 pub async fn pull(serial: &str, remote: &str, local_dir: &Path) -> Result<PathBuf> {
@@ -539,6 +574,16 @@ ls: /sdcard/missing: No such file or directory
         assert_eq!(free_path(&dir, "a.jpg"), dir.join("a (1).jpg"));
         assert_eq!(free_path(&dir, ".nomedia"), dir.join(".nomedia (1)"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recognizes_media_filenames() {
+        for name in ["photo.PNG", "clip.mp4", "song.flac", "shot.webp", "memo.m4a"] {
+            assert!(is_media_filename(name), "{name}");
+        }
+        for name in ["notes.txt", "app.apk", "archive.zip", "noext"] {
+            assert!(!is_media_filename(name), "{name}");
+        }
     }
 
     #[test]

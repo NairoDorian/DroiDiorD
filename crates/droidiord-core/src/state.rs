@@ -47,6 +47,8 @@ pub struct AppState {
     pub oneui_cache: Mutex<HashMap<String, bool>>,
     /// The active QR pairing flow, if any (only one at a time).
     pub pairing: Mutex<Option<PairingSession>>,
+    /// Dedicated phone microphone stream and SAR virtual microphone bridge.
+    pub mic: Mutex<crate::mic::MicRuntimeState>,
     next_id: AtomicU64,
 }
 

@@ -46,11 +46,18 @@ pub mod files;
 pub mod friendly;
 pub mod helper;
 pub mod hotkeys;
+pub mod keymap;
 pub mod logbook;
+pub mod logcat;
+pub mod macros;
+pub mod mcp;
 pub mod media;
+pub mod mic;
 pub mod notifications;
+pub mod ocr;
 pub mod panic_log;
 pub mod paths;
+pub mod perf;
 pub mod portable;
 pub mod presets;
 pub mod process;
@@ -58,6 +65,7 @@ pub mod quick;
 pub mod reconnect;
 pub mod schema;
 pub mod scrcpy;
+pub mod scroll_shot;
 pub mod session;
 pub mod state;
 pub mod store;
@@ -198,6 +206,7 @@ impl Core {
                 let _ = session.child.start_kill();
             }
         }
+        mic::shutdown(self);
     }
 }
 

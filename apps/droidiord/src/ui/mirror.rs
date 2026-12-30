@@ -201,6 +201,7 @@ impl DroidApp {
 
         let start_serial = serial.clone();
         let shot_serial = serial.clone();
+        let scroll_serial = serial.clone();
         let send_serial = serial.clone();
 
         card(&p)
@@ -285,6 +286,20 @@ impl DroidApp {
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 if let Some(serial) = shot_serial.clone() {
                                     this.screenshot(serial, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("session-scroll-shot")
+                            .small()
+                            .icon(IconName::ScrollText)
+                            .label("Scroll shot")
+                            .tooltip("Capture up to 7 scrolled screens and stitch into one tall PNG")
+                            .loading(self.is_busy("scroll-shot"))
+                            .disabled(!ready)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                if let Some(serial) = scroll_serial.clone() {
+                                    this.take_scroll_screenshot(serial, window, cx);
                                 }
                             })),
                     )

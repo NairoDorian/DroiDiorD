@@ -358,5 +358,19 @@
       "misc": { "noTerminalTitle": true }
     },
     "expected": ["--video-codec=h265", "--hwdec=d3d11va", "--no-terminal-title"]
+  },
+  {
+    "name": "scrcpy 5.2 vd-name and vd-desktop-mode",
+    "config": {
+      "app": { "newDisplay": "1600x900/200", "vdName": "WorkDesk", "vdDesktopMode": true }
+    },
+    "expected": ["--new-display=1600x900/200", "--vd-name=WorkDesk", "--vd-desktop-mode"]
+  },
+  {
+    "name": "scrcpy 5.2 omits vd-desktop-mode when no-vd-system-decorations is set",
+    "config": {
+      "app": { "noVdSystemDecorations": true, "vdDesktopMode": true }
+    },
+    "expected": ["--no-vd-system-decorations"]
   }
 ]

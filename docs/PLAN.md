@@ -4,7 +4,7 @@ Started 2026-12-11.
 
 ## Decisions
 
-- **UI**: GPUI through `gpui-kit = "=0.13.0"` only (gpui-pre 0.3.16 + gpui-component). Pinned
+- **UI**: GPUI through `gpui-kit = "=1.2.0"` only (official `gpui 0.3.0` + `gpui-component 1.2.0`). Pinned
   exactly; GPUI moves only with gpui-kit (NodeVibeCode D-13).
 - **Layering**: `droidiord-core` (no UI) and `droidiord-update` (no UI) below `apps/droidiord` (GPUI).
 - **One root view** (`DroidApp`) whose render code is split across `ui/*` modules; child entities only
@@ -97,8 +97,11 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
 7. Tray icon: show/hide, devices, quit — done 2026-12-22 on Windows (entry below).
 
 **E. Later**
-- Audio in the built-in engine (raw or Opus stream to WASAPI).
-- Keymap Studio (QtScrcpy JSON) and the wall's synchronised tap; logcat tab; MCP server.
+- D3D11 zero-copy NV12 decode & GPU conversion + oldest-first frame pacing.
+- Keymap Studio (QtScrcpy JSON); phone-as-webcam (`IMFVirtualCamera`).
+- Optional iOS 27+ support via pure-Rust `idevice` (MIT).
+- Completed in 2026-12-30: built-in WASAPI audio with smooth ±0.5% drift resampling, synced wall tap, virtualized `uniform_list` live logcat viewer, scrolling screenshot stitcher, Ghost click-through mode (`Ctrl+Alt+Shift+G`), Work Profile / multi-user app picker, live FPS/resolution telemetry, local stdio MCP server (`--mcp [--readonly]`, 23 tools), off-screen decoder parking, automatic `SCAN_FILE` media indexing, built-in gaming keymapper (`Alt+K` + WASD/tap/swipe HUD), touch macro recorder + fleet replay, live CPU/RAM/mA profiler sparkline, broadcast clipboard & auto-refresh wall previews, `Ctrl+Alt+Shift+N` global device switcher, and `scrcpy.exe` DeX auto-reconnect.
+
 - adb host protocol instead of process spawns.
 
 **Needs the owner**
@@ -566,3 +569,138 @@ tests for every parser and message. Each phase ends with `cargo xtask gate` gree
   Desktop tab, Mirror workspace, Command Palette, Apps Manager, Files browser, Device Wall, Settings
   themes, Diagnostics Doctor) and rewrote `README.md` with comparison matrix, 3-tier architecture,
   shortcuts, and CLI docs.
+
+## Progress 2026-12-30 (Round 4 Android & iOS survey + zero-new-crate upgrades)
+- **Research**: audited 30+ Nov–Dec 2026 Android desktop/DeX, `scrcpy v5.2`, audio/camera, OCR, MCP, and
+  iPhone/iOS (`iOS 27+` CoreDevice `displayservice`/`UniversalHID`, AirPlay 2) repos via `gh api`; saved
+  source-cited report in `docs/research/DEC-2026-ECOSYSTEM-SURVEY.md` and linked from `docs/REFERENCES.md`.
+- **Built-in 48 kHz stereo WASAPI audio** (`droidiord-mirror/src/audio.rs`, `session.rs`, `phone_window.rs`,
+  `ui/deskmode.rs`): bounded 60–250 ms whole-frame PCM jitter queue (`AudioJitterQueue`), per-device single
+  audio holder (`has_audio_for`), mute toggles in `PhoneWindow` bar and pane context menu. Errors end only
+  the audio thread without tearing down video/control.
+- **In-process Windows WinRT OCR copy (`Alt+C`) with scroll-stitching** (`droidiord-core/src/ocr.rs`,
+  `phone_window.rs`, `ui/deskmode.rs`): feeds `RenderImage::as_bytes(0)` BGRA8 directly into
+  `OcrEngine::TryCreateFromUserProfileLanguages()` off the UI thread, merges overlapping scrolled captures
+  within 30 s (`Alt+R` resets buffer), copies straight to clipboard.
+- **Pinch-to-zoom, Screen-off, Always-on-top & Opacity** (`phone_window.rs`, `dex_wm.rs`, `ui/deskmode.rs`):
+  `Ctrl+Wheel` 2-finger pinch synthesis (`POINTER_ID_GENERIC_FINGER` / `-1` with 300 ms idle lift),
+  `SetDisplayPower` screen-off toggle, and standalone-window `HWND_TOPMOST` / `WS_EX_LAYERED` opacity
+  dispatched off the UI thread via `core.spawn_blocking` (AGENTS.md rule 6).
+- **Concurrent Device Wall fan-out + normalized Sync Tap** (`device.rs`, `ui/wall.rs`): upgraded broadcast
+  keys, screenshots, and shell-on-all to concurrent `tokio::task::JoinSet` (order preserved); added
+  `Sync tap` toggle mapping normalized preview clicks across heterogeneous device resolutions.
+- **`scrcpy v5.2` flags & privacy-redacted diagnostics** (`scrcpy/mod.rs`, `schema.rs`, `parity.json`,
+  `system.rs`, `ui/settings.rs`): added `--vd-name` and `--vd-desktop-mode` (suppressed when
+  `--no-vd-system-decorations` is set), SDL3 `--render-driver` options (`direct3d11`/`direct3d12`/`vulkan`/
+  `gpu`), and `redact_diagnostics` + **Copy redacted report** button next to **Run Doctor**.
+- **Zero new Cargo crates** (`--locked` preserved): only enabled already-locked `windows = "0.62.2"` features.
+
+## Progress 2026-12-30 (Round 4 Wave 2 — zero-new-crate upgrades)
+- **Smooth clock-drift audio resampling (±0.5%)** (`droidiord-mirror/src/audio.rs`): upgraded
+  `AudioJitterQueue` to stereo `[i16; 2]` frames with deadband (`±15%`) and proportional linear
+  interpolation capped at `±0.5%` to eliminate clock-drift cracks while preserving whole-frame overflow
+  protection.
+- **Multi-user / Work Profile support** (`droidiord-core/src/apps.rs`, `ui/apps.rs`, `ui/desktop.rs`):
+  parses `pm list users`, adds `list_installed_for_user` / `launch_for_user` / `force_stop_for_user`, and
+  surfaces a **Profile** picker in the Apps tab whenever more than one Android user/profile exists.
+- **Virtualized live `adb logcat` viewer** (`droidiord-core/src/logcat.rs`, `events.rs`, `ui/logs.rs`):
+  isolated 20,000-line `LogcatBuffer` with O(1) warn/error counts, 80 ms batched `adb logcat -v threadtime`
+  streaming (`kill_on_drop`), `App logs` | `Logcat` pill toggle, `uniform_list` fixed `22 px` rows,
+  Start/Stop/Pause/Clear-device (`-c`)/Copy controls, min-level picker, and tag/message/PID search.
+- **Vertical scrolling screenshot stitcher** (`droidiord-core/src/scroll_shot.rs`, `app.rs`, `ui/mirror.rs`,
+  `ui/palette.rs`): captures up to 7 downward-scrolled PNGs, strips duplicate static top headers and bottom
+  navigation bars, detects best vertical overlap via subsampled row SAD, stops early at end of scroll, and
+  saves a single tall PNG via **Scroll shot** or the Command Palette.
+- **Click-through Ghost mode + global escape hotkey** (`dex_wm.rs`, `hotkeys.rs`, `phone_window.rs`,
+  `app.rs`, `tray.rs`): `WS_EX_LAYERED | WS_EX_TRANSPARENT` + topmost toggled off the UI thread
+  (`core.spawn_blocking`), global `Ctrl+Alt+Shift+G` (`Hotkey::ExitGhost`), and **Exit Ghost mode** in the
+  Windows tray menu.
+- **Live FPS & resolution telemetry pill** (`phone_window.rs`, `ui/deskmode.rs`): rolling 1-second FPS
+  counter emitted via `PhoneEvent::Stats` into standalone `PhoneWindow` bar and Desktop Mode pane title
+  bars (zero cross-window entity reads).
+- **Local stdio MCP server (`--mcp [--readonly]`)** (`droidiord-core/src/mcp.rs`, `main.rs`,
+  `ui/settings.rs`): pure `std::io` + `serde_json` JSON-RPC 2.0 server (`2024-11-05`) with 12 read-only
+  tools and 8 guarded mutating tools, pure-Rust RFC 4648 base64, `uiautomator` XML parser with normalized
+  bounds, password/OTP/card redaction, payment/banking/lockscreen foreground safety guard, and **Copy MCP
+  config** button in Settings › Diagnostics.
+
+## Progress 2026-12-30 (Round 4 Wave 3 — zero-new-crate upgrades)
+- **Off-screen decoder parking & automatic `SCAN_FILE` indexing** (`droidiord-mirror/src/session.rs`,
+  `droidiord-core/src/files.rs`, `phone_window.rs`, `ui/files.rs`): drops the Media Foundation decoder
+  after 3 s hidden while keeping the control socket open and caching SPS/PPS configs; sends `SCAN_FILE`
+  (or `MEDIA_SCANNER_SCAN_FILE` broadcast) after pushing media files.
+- **Built-in gaming keymapper + HUD overlay** (`droidiord-core/src/keymap.rs`, `phone_window.rs`,
+  `ui/deskmode.rs`): 3 built-in profiles (MOBA / FPS / Platformer) with normalized 8-way WASD joystick,
+  tap/swipe bindings, disjoint pointer IDs, `Alt+K` cycling, and translucent active-glow keycaps.
+- **Touch macro recorder & fleet replay** (`droidiord-core/src/macros.rs`, `phone_window.rs`, `app.rs`,
+  `ui/deskmode.rs`, `ui/wall.rs`): records normalized touches/keys with 25 ms move throttling, persists
+  up to 25 macros in SQLite settings, replays locally via scrcpy control socket or across the Device Wall
+  via concurrent `JoinSet`.
+- **Live performance profiler HUD** (`droidiord-core/src/perf.rs`, `app.rs`, `ui/sidebar.rs`): 3 s
+  opt-in polling of CPU %, RAM used/total MB, battery current mA, and optional app jank % with a 20-bar
+  CPU sparkline in the Device sidebar.
+- **Device Wall fleet upgrade** (`app.rs`, `ui/wall.rs`): in-flight-guarded 4 s auto-refresh previews,
+  broadcast PC → Fleet clipboard push, and fleet macro replay picker.
+- **Global next-device hotkey, window rects & DeX auto-reconnect** (`hotkeys.rs`, `dex_wm.rs`,
+  `reconnect.rs`, `app.rs`, `ui/desktop.rs`): `Ctrl+Alt+Shift+N` (`Hotkey::NextDevice`), Win32
+  `get_window_rect_pid`, and `ReconnectAction::RestartDex` to relaunch `scrcpy.exe` DeX windows after a
+  drop.
+- **MCP Wave 3 tools** (`droidiord-core/src/mcp.rs`): expanded to 23 total tools (14 read-only / 9
+  guarded mutating) by adding `get_perf`, `list_macros`, and `play_macro`.
+
+## Progress 2026-12-30 (Synchronous Audio Router Virtual Mic & Micpy Suite)
+- **Pure-Rust user-mode SAR bridge** (`droidiord-core/src/mic/sar.rs`): talks to a user-installed
+  `SynchronousAudioRouter.sys` driver over Win32 IOCTLs (`SAR_SET_BUFFER_LAYOUT`, `SAR_CREATE_ENDPOINT`,
+  `SAR_WAIT_HANDLE_QUEUE`, `SAR_SEND_FORMAT_CHANGE_EVENT`) with zero GPL code vendored. Creates an
+  internal `<brand> Loopback` render endpoint and a custom-named recording endpoint (up to 63 UTF-16
+  code units), runs the 10 ms shared-memory ring-buffer transport loop (`timeBeginPeriod(1)`, channel
+  remapping, late-generation checks), and supports **live renaming** (tears down old endpoint, creates
+  the renamed endpoint, and re-routes the active mic stream PID seamlessly).
+- **Windows per-app audio routing & WASAPI volume** (`droidiord-core/src/mic/{com,routing,volume}.rs`):
+  enumerates active/all render & capture devices via `IMMDeviceEnumerator`, resolves SWD paths, routes
+  only the mic `scrcpy` process via WinRT `AudioPolicyConfig` + `HKCU\...\DefaultEndpoint\scrcpy_0|1`
+  (cleaned up on stream stop and `Core::shutdown`), controls live volume/mute via `ISimpleAudioVolume`,
+  and launches Windows Volume Mixer (`ms-settings:apps-volume`).
+- **Audio / Mic GPUI tab (`Tab::Audio`, `Ctrl+6`, Settings `Ctrl+7`)** (`apps/droidiord/src/ui/audio.rs`):
+  full `Micpy` feature set including SAR driver status + download/re-check, custom virtual mic naming &
+  live rename, detected Windows microphones strip, 4 latency presets (`10ms RAW`, `25ms Game`, `50ms Bal`,
+  `120ms Hi-Fi`), all 11 `--audio-source` modes, codec/bitrate/buffer controls, all 6 stream switches,
+  quick timestamped `--record` path generator, live WASAPI volume slider + mute, output device override,
+  Windows Volume Mixer launcher, Command Palette actions, `--doctor` SAR check, and MCP tools
+  `get_mic_status` (read-only) + `configure_mic` (mutating; 15 read-only / 25 total).
+
+## Progress 2026-12-30 (SAR v0.14.0 Auto-Installer/DSP/VU Meter & scrcpy Auto-Update/Path Picker)
+- **SAR v0.14.0 alignment & auto-installer** (`crates/droidiord-core/src/mic/sar_installer.rs`,
+  `paths.rs`, `events.rs`): detects installed SAR version via Windows Uninstall registry, checks latest
+  `eiz/SynchronousAudioRouter` release (`v0.14.0`, WHCP-signed, Secure Boot compatible, MIT Rust kernel
+  driver), caches & verifies the official MSI against `SHA256SUMS.txt` (fail closed), stops any active
+  `SarBridge` before upgrading, and launches `msiexec /i <msi> REQUIREADMINUSER=Any`. Removed deprecated
+  `SAR_SEND_FORMAT_CHANGE_EVENT` (dropped in v0.14.0).
+- **SAR transport DSP, format & live VU meter** (`crates/droidiord-core/src/mic/sar.rs`, `ui/audio.rs`):
+  configurable `48 kHz` / `44.1 kHz` sample rate and stereo/mono recording endpoints, lock-free atomic
+  **mic boost / gain (`0–200%` with smooth `tanh` soft-limiting)**, **noise gate (`0–100%`, 80 ms hold)**,
+  immediate transport mute, live `Phone Audio In` / `Windows App Listening` activity LEDs, and a 16-segment
+  peak/RMS VU meter driven by a lightweight 120 ms atomic UI ticker.
+- **`scrcpy` auto-update checks & custom `.exe`/folder picker** (`scrcpy/mod.rs`, `binaries.rs`,
+  `system.rs`, `ui/settings.rs`, `ui/mod.rs`): added `BinarySource` tags (`Custom path` / `Managed install`
+  / `System PATH`), direct `scrcpy.exe` OR folder path resolution (with automatic sibling `adb.exe`
+  lookup), native **Browse scrcpy…** / **Browse folder…** / **Reset** buttons, semver-aware
+  `is_newer_version` (handles `5.2` vs `5.2.0`), startup update checks, opt-in **Auto-update managed
+  scrcpy on start** toggle, and header **Update scrcpy** CTA.
+- **Overall app polish** (`tray.rs`, `ui/mod.rs`, `ui/sidebar.rs`, `ui/palette.rs`, `mcp.rs`):
+  header **Mic** status pill, system tray **Phone mic stream** toggle, sidebar right-click **Use as PC
+  microphone**, Command Palette update/install commands, richer `--doctor` SAR version check, and
+  enriched MCP `get_mic_status` (`sarInstalledVersion`, `scrcpyPath`, `scrcpySource`).
+
+## Progress 2026-12-30 (Full Dependency, Toolchain & scrcpy 5.2 Upgrade)
+- **Rust toolchain**: upgraded `rust-toolchain.toml` from `nightly-2026-12-11` (`rustc 1.102.0-nightly`)
+  to `nightly-2026-12-30` (`rustc 1.103.0-nightly`).
+- **All direct & transitive crates updated to latest**: `gpui-kit 1.2.0` (official `gpui 0.3.0` replacing
+  `gpui-pre 0.3.16`), `windows 0.101.0`, `tray-icon 0.29.0`, `mdns-sd 0.23.1`, `tokio 1.55.1`,
+  `reqwest 0.13.6`, `zip 9.10.1`, `flate2 1.2.0`, `tar 0.4.47`, `rand 0.10.5`, `serde 1.0.230`,
+  `serde_json 1.0.157`, `anyhow 1.0.105`, `thiserror 2.0.27`, `tracing 0.1.45`,
+  `tracing-subscriber 0.3.24`, `chrono 0.4.46`, plus 184 transitive packages refreshed in `Cargo.lock`.
+- **Compatibility fix**: updated `HSTRING::to_string()` → `HSTRING::to_string_lossy()` in
+  `crates/droidiord-core/src/ocr.rs` for `windows-strings 0.101.0`, and updated `[profile.dev.package]`
+  specs in `Cargo.toml` from `gpui-pre*` to official `gpui*` crates.
+- **Managed tools**: upgraded local `scrcpy` to **`5.2`** (SHA-256 verified against `SHA256SUMS.txt`).

@@ -21,10 +21,20 @@ pub enum CoreEvent {
     Pairing(PairingEvent),
     /// Progress of the scrcpy installer: stage name and percent.
     BinaryDownload { stage: String, percent: u8 },
+    /// Progress of the SAR virtual microphone driver installer: stage name and percent.
+    SarDownload { stage: String, percent: u8 },
     /// A system-wide shortcut was pressed (see [`crate::hotkeys`]).
     Hotkey(crate::hotkeys::Hotkey),
     /// The phone's notifications changed (pushed by the companion app, see [`crate::companion::watch`]).
     PhoneChanged { serial: String },
     /// "Send to PC" on the phone left something to take (see [`crate::companion::take_shared`]).
     PhoneShared { serial: String },
+    /// Batched live `adb logcat` lines (kept separate from app logs).
+    LogcatBatch { serial: String, entries: Vec<crate::logcat::LogcatEntry> },
+    /// A live `adb logcat` stream exited.
+    LogcatStopped { serial: String, reason: Option<String> },
+    /// The dedicated phone microphone stream started or stopped.
+    MicStatus { running: bool, pid: Option<u32>, serial: Option<String> },
+    /// The SAR virtual microphone bridge changed state or name.
+    VirtualMicChanged(crate::mic::sar::VirtualMicStatus),
 }

@@ -48,6 +48,13 @@ pub fn managed_bin_dir() -> PathBuf {
     data_dir().join(BIN_DIR_NAME)
 }
 
+/// Cached, SHA-256-verified Synchronous Audio Router (SAR) installer downloads.
+pub fn sar_downloads_dir() -> PathBuf {
+    let dir = data_dir().join("downloads").join("sar");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn database_path() -> PathBuf {
     data_dir().join(DATABASE_FILE)
 }

@@ -30,7 +30,7 @@ raw-window-handle = "0.6.2"
 
 [target.'cfg(windows)'.dependencies]
 # The tray icon and its menu (muda), as NodeVibeCode's Noodle uses it. No default features: they are Linux's.
-tray-icon = { version = "0.28.0", default-features = false }
+tray-icon = { version = "0.29.0", default-features = false }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

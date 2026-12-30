@@ -27,7 +27,17 @@ mod imp {
     const SW_MINIMIZE: i32 = 6;
     const SW_RESTORE: i32 = 9;
     const SWP_NOZORDER: UINT = 0x0004;
+    const SWP_NOMOVE: UINT = 0x0002;
+    const SWP_NOSIZE: UINT = 0x0001;
+    const SWP_NOACTIVATE: UINT = 0x0010;
+    const SWP_FRAMECHANGED: UINT = 0x0020;
     const SWP_SHOWWINDOW: UINT = 0x0040;
+    const HWND_TOPMOST: HWND = -1;
+    const HWND_NOTOPMOST: HWND = -2;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TRANSPARENT: isize = 0x0000_0020;
+    const WS_EX_LAYERED: isize = 0x0008_0000;
+    const LWA_ALPHA: DWORD = 0x0000_0002;
     const SPI_GETWORKAREA: UINT = 0x0030;
 
     #[repr(C)]
@@ -53,6 +63,10 @@ mod imp {
         fn BringWindowToTop(hWnd: HWND) -> BOOL;
         fn GetForegroundWindow() -> HWND;
         fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: UINT) -> BOOL;
+        fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
+        fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+        fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+        fn SetLayeredWindowAttributes(hwnd: HWND, crKey: DWORD, bAlpha: u8, dwFlags: DWORD) -> BOOL;
         fn SystemParametersInfoW(uiAction: UINT, uiParam: UINT, pvParam: *mut c_void, fWinIni: UINT) -> BOOL;
     }
 
@@ -143,6 +157,71 @@ mod imp {
         unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && GetForegroundWindow() == hwnd }
     }
 
+    /// Toggles `HWND_TOPMOST` on a standalone window. Never call from a GPUI update (AGENTS.md 6).
+    pub fn set_always_on_top(hwnd: isize, on: bool) -> bool {
+        let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        unsafe { SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != 0 }
+    }
+
+    /// Sets window opacity (`0..=255`) via `WS_EX_LAYERED` + `LWA_ALPHA`.
+    /// Never call from a GPUI update (AGENTS.md 6).
+    pub fn set_opacity(hwnd: isize, alpha: u8) -> bool {
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if alpha == u8::MAX {
+                let _ = SetLayeredWindowAttributes(hwnd, 0, u8::MAX, LWA_ALPHA);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
+                true
+            } else {
+                if ex & WS_EX_LAYERED == 0 {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                }
+                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) != 0
+            }
+        }
+    }
+
+    /// Toggles click-through Ghost mode (`WS_EX_LAYERED | WS_EX_TRANSPARENT` + topmost).
+    /// When disabling, restores `alpha` and `restore_topmost`. Never call from a GPUI update (AGENTS.md 6).
+    pub fn set_click_through(hwnd: isize, on: bool, alpha: u8, restore_topmost: bool) -> bool {
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+            if on {
+                let next_ex = ex | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                let ok_alpha = SetLayeredWindowAttributes(hwnd, 0, alpha.clamp(60, 235), LWA_ALPHA) != 0;
+                let ok_pos = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) != 0;
+                ok_alpha && ok_pos
+            } else {
+                let mut next_ex = ex & !WS_EX_TRANSPARENT;
+                if alpha == u8::MAX {
+                    let _ = SetLayeredWindowAttributes(hwnd, 0, u8::MAX, LWA_ALPHA);
+                    next_ex &= !WS_EX_LAYERED;
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                } else {
+                    next_ex |= WS_EX_LAYERED;
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                    let _ = SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                }
+                let after = if restore_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                SetWindowPos(hwnd, after, 0, 0, 0, 0, flags) != 0
+            }
+        }
+    }
+
+    pub fn get_window_rect_pid(pid: u32) -> Option<(i32, i32, i32, i32)> {
+        let hwnd = find_hwnd_for_pid(pid)?;
+        let mut rect = RECT::default();
+        let ok = unsafe { GetWindowRect(hwnd, &mut rect) };
+        (ok != 0 && rect.right > rect.left && rect.bottom > rect.top).then_some((
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        ))
+    }
+
     pub fn work_area() -> (i32, i32, i32, i32) {
         let mut rect = RECT::default();
         let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect as *mut RECT as *mut c_void, 0) };
@@ -170,12 +249,27 @@ mod imp {
     pub fn in_front(_hwnd: isize) -> bool {
         true
     }
+    pub fn set_always_on_top(_hwnd: isize, _on: bool) -> bool {
+        false
+    }
+    pub fn set_opacity(_hwnd: isize, _alpha: u8) -> bool {
+        false
+    }
+    pub fn set_click_through(_hwnd: isize, _on: bool, _alpha: u8, _restore_topmost: bool) -> bool {
+        false
+    }
+    pub fn get_window_rect_pid(_pid: u32) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
     pub fn work_area() -> (i32, i32, i32, i32) {
         (0, 0, 1920, 1040)
     }
 }
 
-pub use imp::{allow_set_foreground_any, focus_pid, in_front, minimize_pid, set_bounds_pid, set_shown, work_area};
+pub use imp::{
+    allow_set_foreground_any, focus_pid, get_window_rect_pid, in_front, minimize_pid, set_always_on_top,
+    set_bounds_pid, set_click_through, set_opacity, set_shown, work_area,
+};
 
 /// Arrange a slice of running `scrcpy` PIDs according to `layout`:
 /// - `"side-by-side"`: split screen horizontally across all windows

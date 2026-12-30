@@ -157,6 +157,9 @@ pub struct Pane {
     pub minimized: bool,
     /// A session runs or is starting (from [`PhoneEvent::Live`]).
     pub live: bool,
+    /// Cached frame size and rolling FPS from [`PhoneEvent::Stats`].
+    pub frame_size: (u32, u32),
+    pub fps: u16,
     _events: Subscription,
 }
 
@@ -320,6 +323,10 @@ fn pane_context_menu(
     let w_home = weak.clone();
     let w_recents = weak.clone();
     let w_shot = weak.clone();
+    let w_ocr = weak.clone();
+    let w_screen = weak.clone();
+    let w_mute = weak.clone();
+    let w_keymap = weak.clone();
     let w_rot = weak.clone();
     let w_reset = weak.clone();
     let w_reconn = weak.clone();
@@ -353,27 +360,53 @@ fn pane_context_menu(
         .item(PopupMenuItem::new("Back").icon(IconName::ArrowLeft).on_click(move |_, _, cx| {
             let _ = w_back.update(cx, |app, cx| {
                 if let Some(i) = app.desk.index(id) {
-                    app.desk.panes[i].view.read(cx).key_tap(keycode::BACK);
+                    app.desk.panes[i].view.update(cx, |view, _| view.key_tap(keycode::BACK));
                 }
             });
         }))
         .item(PopupMenuItem::new("Home").icon(IconName::House).on_click(move |_, _, cx| {
             let _ = w_home.update(cx, |app, cx| {
                 if let Some(i) = app.desk.index(id) {
-                    app.desk.panes[i].view.read(cx).key_tap(keycode::HOME);
+                    app.desk.panes[i].view.update(cx, |view, _| view.key_tap(keycode::HOME));
                 }
             });
         }))
         .item(PopupMenuItem::new("Recent apps").icon(IconName::SquareStack).on_click(move |_, _, cx| {
             let _ = w_recents.update(cx, |app, cx| {
                 if let Some(i) = app.desk.index(id) {
-                    app.desk.panes[i].view.read(cx).key_tap(keycode::APP_SWITCH);
+                    app.desk.panes[i].view.update(cx, |view, _| view.key_tap(keycode::APP_SWITCH));
                 }
             });
         }))
         .separator()
         .item(PopupMenuItem::new("Screenshot window").icon(IconName::Camera).on_click(move |_, window, cx| {
             let _ = w_shot.update(cx, |app, cx| app.screenshot_pane(id, window, cx));
+        }))
+        .item(PopupMenuItem::new("Copy screen text (OCR)").icon(IconName::ScanText).on_click(move |_, window, cx| {
+            let _ = w_ocr.update(cx, |app, cx| app.ocr_pane(id, window, cx));
+        }))
+        .item(PopupMenuItem::new("Toggle phone screen off").icon(IconName::MonitorOff).on_click(move |_, _, cx| {
+            let _ = w_screen.update(cx, |app, cx| {
+                if let Some(i) = app.desk.index(id) {
+                    app.desk.panes[i].view.update(cx, |view, cx| view.toggle_screen_power(cx));
+                }
+            });
+        }))
+        .item(PopupMenuItem::new("Mute / unmute audio").icon(IconName::VolumeX).on_click(move |_, _, cx| {
+            let _ = w_mute.update(cx, |app, cx| {
+                if let Some(i) = app.desk.index(id) {
+                    app.desk.panes[i].view.update(cx, |view, cx| view.toggle_mute(cx));
+                }
+            });
+        }))
+        .item(PopupMenuItem::new("Cycle gaming keymap (Alt+K)").icon(IconName::Gamepad2).on_click(move |_, _, cx| {
+            let _ = w_keymap.update(cx, |app, cx| {
+                if let Some(i) = app.desk.index(id) {
+                    app.desk.panes[i].view.update(cx, |view, cx| {
+                        let _ = view.cycle_keymap(cx);
+                    });
+                }
+            });
         }))
         .item(PopupMenuItem::new("Rotate").icon(IconName::RotateCw).on_click(move |_, _, cx| {
             let _ = w_rot.update(cx, |app, cx| {
@@ -512,7 +545,8 @@ impl DroidApp {
             return self.raise_pane(id, window, cx);
         }
         let label = self.device_label(&serial);
-        let options = MirrorOptions { serial, max_size: 1920, stay_awake: true, ..Default::default() };
+        let audio = !self.has_audio_for(&serial);
+        let options = MirrorOptions { serial, max_size: 1920, stay_awake: true, audio, ..Default::default() };
         self.add_pane(options, None, label, SCREEN_CLIENT, window, cx);
     }
 
@@ -568,6 +602,17 @@ impl DroidApp {
                     let _ = app.store.set_app_size(&size_serial, package, u32::from(*w), u32::from(*h));
                 }
             }
+            PhoneEvent::Stats { width, height, fps } => {
+                if let Some(i) = app.desk.index(id) {
+                    app.desk.panes[i].frame_size = (*width, *height);
+                    app.desk.panes[i].fps = *fps;
+                    cx.notify();
+                }
+            }
+            PhoneEvent::MacroSaved(m) => {
+                app.save_macro(m.clone());
+                cx.notify();
+            }
         });
         self.desk.panes.push(Pane {
             id,
@@ -579,6 +624,8 @@ impl DroidApp {
             snapped,
             minimized: false,
             live: true,
+            frame_size: (0, 0),
+            fps: 0,
             _events: events,
         });
         self.raise_pane(id, window, cx);
@@ -643,6 +690,36 @@ impl DroidApp {
                 self.minimize_pane(id, window, cx);
             }
         }
+    }
+
+    pub(crate) fn ocr_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.desk.index(id).map(|i| &self.desk.panes[i]) else { return };
+        let view = pane.view.clone();
+        let Some(job) = view.read(cx).ocr_frame_async() else {
+            self.warn(window, cx, "No video frame ready for OCR yet.");
+            return;
+        };
+        self.run(
+            window,
+            cx,
+            async move {
+                job.await
+                    .map_err(|e| droidiord_core::Error::other(e.to_string()))?
+                    .map_err(droidiord_core::Error::other)
+            },
+            move |app, result, window, cx| match result {
+                Ok(text) => {
+                    let merged = view.update(cx, |v, cx| v.apply_ocr_text(text, cx));
+                    if merged.trim().is_empty() {
+                        app.info(window, cx, "No text detected on screen.");
+                    } else {
+                        let lines = merged.lines().count();
+                        app.success(window, cx, format!("Copied {lines} line(s) of screen text to clipboard."));
+                    }
+                }
+                Err(e) => app.error(window, cx, format!("OCR failed: {e}")),
+            },
+        );
     }
 
     pub(crate) fn screenshot_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -953,7 +1030,7 @@ impl DroidApp {
                 move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     if let Some(i) = this.desk.index(id) {
-                        this.desk.panes[i].view.read(cx).key_tap(keycode::BACK);
+                        this.desk.panes[i].view.update(cx, |view, _| view.key_tap(keycode::BACK));
                     }
                 },
             )))
@@ -961,7 +1038,7 @@ impl DroidApp {
                 move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     if let Some(i) = this.desk.index(id) {
-                        this.desk.panes[i].view.read(cx).key_tap(keycode::HOME);
+                        this.desk.panes[i].view.update(cx, |view, _| view.key_tap(keycode::HOME));
                     }
                 },
             )))
@@ -1022,6 +1099,21 @@ impl DroidApp {
             } else {
                 pane.label.clone()
             }))
+            .when(pane.live && pane.frame_size.0 > 0 && pane.rect.w >= 420.0, |el| {
+                let (w, h) = pane.frame_size;
+                let text = if pane.fps > 0 { format!("{w}×{h} · {} fps", pane.fps) } else { format!("{w}×{h}") };
+                el.child(
+                    div()
+                        .flex_none()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(alpha(gpui_kit::white(), 0.08))
+                        .text_xs()
+                        .text_color(alpha(gpui_kit::white(), 0.72))
+                        .child(text),
+                )
+            })
             .child(buttons)
     }
 

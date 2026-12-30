@@ -33,7 +33,14 @@ enum Pick {
     Theme(&'static str),
     OpenDownloads,
     OpenPictures,
+    ScrollShot,
     Doctor,
+    ToggleMicStream,
+    ToggleVirtualMic,
+    OpenVolumeMixer,
+    CheckToolUpdates,
+    InstallScrcpy,
+    InstallSar,
     /// The row's own Action already ran (the row also shows its shortcut).
     Done,
 }
@@ -105,9 +112,39 @@ impl DroidApp {
             }
             Some(Pick::OpenDownloads) => cx.open_with_system(&droidiord_core::paths::downloads_dir()),
             Some(Pick::OpenPictures) => cx.open_with_system(&droidiord_core::paths::pictures_dir()),
+            Some(Pick::ScrollShot) => {
+                if let Some(serial) = self.selected.clone() {
+                    self.take_scroll_screenshot(serial, window, cx);
+                }
+            }
             Some(Pick::Doctor) => {
                 self.switch_tab(Tab::Settings, window, cx);
                 self.run_doctor(window, cx);
+            }
+            Some(Pick::ToggleMicStream) => {
+                if self.mic_running {
+                    self.stop_mic_stream(window, cx);
+                } else {
+                    self.start_mic_stream(window, cx);
+                }
+            }
+            Some(Pick::ToggleVirtualMic) => {
+                if self.virtual_mic.active {
+                    self.stop_virtual_mic_bridge(window, cx);
+                } else {
+                    self.apply_or_rename_virtual_mic(window, cx);
+                }
+            }
+            Some(Pick::OpenVolumeMixer) => self.open_volume_mixer(window, cx),
+            Some(Pick::CheckToolUpdates) => {
+                self.check_tools_update(false, window, cx);
+                #[cfg(windows)]
+                self.check_sar_update(window, cx);
+            }
+            Some(Pick::InstallScrcpy) => self.install_tools(window, cx),
+            Some(Pick::InstallSar) => {
+                #[cfg(windows)]
+                self.install_or_update_sar(window, cx);
             }
         }
         cx.notify();
@@ -136,6 +173,12 @@ impl DroidApp {
             ),
             (row("Take a screenshot", IconName::Camera).action(Box::new(TakeScreenshot)).disabled(none), Pick::Done),
             (
+                row("Take a scrolling screenshot", IconName::ScrollText)
+                    .keywords(["stitch", "tall", "long", "capture"])
+                    .disabled(none),
+                Pick::ScrollShot,
+            ),
+            (
                 row("Send files to the phone…", IconName::Upload).keywords(["upload", "push"]).disabled(none),
                 Pick::SendFiles,
             ),
@@ -161,6 +204,46 @@ impl DroidApp {
                 row("Run connection doctor", IconName::Stethoscope)
                     .keywords(["diagnose", "health", "adb", "5037", "doctor"]),
                 Pick::Doctor,
+            ),
+            (
+                row(
+                    if self.mic_running { "Stop phone mic stream" } else { "Start phone mic stream" },
+                    if self.mic_running { IconName::MicOff } else { IconName::Mic },
+                )
+                .keywords(["audio", "microphone", "micpy", "sar", "voice"]),
+                Pick::ToggleMicStream,
+            ),
+            (
+                row(
+                    if self.virtual_mic.active { "Stop SAR virtual mic" } else { "Activate SAR virtual mic" },
+                    IconName::AudioWaveform,
+                )
+                .keywords(["virtual", "microphone", "sar", "rename"]),
+                Pick::ToggleVirtualMic,
+            ),
+            (
+                row("Open Windows Volume Mixer", IconName::ExternalLink)
+                    .keywords(["audio", "mixer", "volume", "sound"]),
+                Pick::OpenVolumeMixer,
+            ),
+            (
+                row("Check for scrcpy & SAR updates", IconName::RefreshCw)
+                    .keywords(["update", "tools", "driver", "scrcpy", "sar"]),
+                Pick::CheckToolUpdates,
+            ),
+            (
+                row("Install / update scrcpy + adb", IconName::Download)
+                    .keywords(["scrcpy", "adb", "tools", "download"]),
+                Pick::InstallScrcpy,
+            ),
+            (
+                row("Download & install / update SAR driver", IconName::Download).keywords([
+                    "sar",
+                    "virtual mic",
+                    "driver",
+                    "audio",
+                ]),
+                Pick::InstallSar,
             ),
             (
                 row(if self.desk.on { "Leave desktop mode" } else { "Enter desktop mode" }, IconName::LayoutDashboard)
@@ -278,7 +361,7 @@ impl DroidApp {
             .child(h_flex().gap_1().items_center().child(Kbd::label("Enter")).child("Run"))
             .child(h_flex().gap_1().items_center().child(Kbd::label("Esc")).child("Close"))
             .child(div().flex_1())
-            .child(div().text_xs().text_color(alpha(p.text_dim, 0.7)).child("Ctrl+1–6 tabs · Ctrl+B sidebar"));
+            .child(div().text_xs().text_color(alpha(p.text_dim, 0.7)).child("Ctrl+1–7 tabs · Ctrl+B sidebar"));
 
         div()
             .id("palette-backdrop")

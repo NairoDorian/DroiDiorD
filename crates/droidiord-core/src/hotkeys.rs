@@ -12,10 +12,15 @@ pub enum Hotkey {
     ToggleMirror,
     /// Save a screenshot of the selected phone.
     Screenshot,
+    /// Exit Ghost click-through mode on all standalone phone windows.
+    ExitGhost,
+    /// Switch to the next connected Android device.
+    NextDevice,
 }
 
 impl Hotkey {
-    pub const ALL: [Hotkey; 3] = [Hotkey::ShowApp, Hotkey::ToggleMirror, Hotkey::Screenshot];
+    pub const ALL: [Hotkey; 5] =
+        [Hotkey::ShowApp, Hotkey::ToggleMirror, Hotkey::Screenshot, Hotkey::ExitGhost, Hotkey::NextDevice];
 
     /// The letter pressed with Ctrl+Alt+Shift (Ctrl+Alt alone is AltGr on many layouts).
     pub fn letter(self) -> char {
@@ -23,6 +28,8 @@ impl Hotkey {
             Hotkey::ShowApp => 'D',
             Hotkey::ToggleMirror => 'M',
             Hotkey::Screenshot => 'S',
+            Hotkey::ExitGhost => 'G',
+            Hotkey::NextDevice => 'N',
         }
     }
 
@@ -31,6 +38,8 @@ impl Hotkey {
             Hotkey::ShowApp => "Show this window",
             Hotkey::ToggleMirror => "Start or stop mirroring the selected phone",
             Hotkey::Screenshot => "Screenshot of the selected phone",
+            Hotkey::ExitGhost => "Exit Ghost click-through mode on phone windows",
+            Hotkey::NextDevice => "Switch to the next connected Android device",
         }
     }
 

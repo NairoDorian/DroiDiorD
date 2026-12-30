@@ -84,11 +84,13 @@ impl DroidApp {
                         let w_mirror = weak_ctx.clone();
                         let w_inapp = weak_ctx.clone();
                         let w_desk = weak_ctx.clone();
+                        let w_mic = weak_ctx.clone();
                         let w_shot = weak_ctx.clone();
                         let w_send = weak_ctx.clone();
                         let w_copy = weak_ctx.clone();
                         let w_rm = weak_ctx.clone();
-                        let (s1, s2, s3, s4, s5, s6, s7) = (
+                        let (s1, s2, s3, s_mic, s4, s5, s6, s7) = (
+                            ctx_serial.clone(),
                             ctx_serial.clone(),
                             ctx_serial.clone(),
                             ctx_serial.clone(),
@@ -134,6 +136,18 @@ impl DroidApp {
                                         let _ = w_desk.update(cx, |app, cx| {
                                             app.select_device(Some(s3.clone()), window, cx);
                                             app.set_desktop_mode(true, window, cx);
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Use as PC microphone")
+                                    .icon(IconName::Mic)
+                                    .disabled(!ready)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = w_mic.update(cx, |app, cx| {
+                                            app.select_device(Some(s_mic.clone()), window, cx);
+                                            app.switch_tab(crate::app::Tab::Audio, window, cx);
+                                            app.start_mic_stream(window, cx);
                                         });
                                     }),
                             )
@@ -727,17 +741,38 @@ impl DroidApp {
                 .child(Icon::new(battery_icon(level, charging)).xsmall())
                 .child(format!("{level}%"))
         });
+        let perf_block = self.render_perf_block(&serial, cx);
+        let perf_serial = serial.clone();
         card(&p)
             .child(
                 h_flex().justify_between().items_center().child(section_heading(&p, IconName::Cpu, "Device")).child(
-                    Button::new("telemetry-refresh")
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::RefreshCw)
-                        .tooltip("Refresh telemetry")
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.refresh_telemetry(&serial, window, cx);
-                        })),
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("perf-watch")
+                                .xsmall()
+                                .ghost()
+                                .toggled(self.perf_watch)
+                                .icon(IconName::Gauge)
+                                .tooltip("Toggle live CPU / RAM / current profiler (3 s)")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.perf_watch = !this.perf_watch;
+                                    if this.perf_watch {
+                                        this.sample_perf(perf_serial.clone(), window, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("telemetry-refresh")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::RefreshCw)
+                                .tooltip("Refresh telemetry")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.refresh_telemetry(&serial, window, cx);
+                                })),
+                        ),
                 ),
             )
             .child(
@@ -811,7 +846,62 @@ impl DroidApp {
             )
             .children(t.oneui_version.as_ref().map(|v| hint(&p, format!("One UI {v}"))))
             .children(t.screen_resolution.as_ref().map(|r| hint(&p, format!("Display {r}"))))
+            .children(perf_block)
             .into_any_element()
+    }
+
+    fn render_perf_block(&self, serial: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let hist = self.perf_history.get(serial);
+        if !self.perf_watch && hist.is_none_or(|h| h.is_empty()) {
+            return None;
+        }
+        let p = theme::palette(cx);
+        let latest = hist.and_then(|h| h.back());
+        let mut chips = h_flex().gap_1().flex_wrap();
+        if let Some(s) = latest {
+            if let Some(cpu) = s.cpu_pct {
+                let col = if cpu >= 80.0 {
+                    theme::rose()
+                } else if cpu >= 50.0 {
+                    theme::amber()
+                } else {
+                    theme::emerald()
+                };
+                chips = chips.child(chip(col, format!("CPU {cpu:.0}%")));
+            }
+            if let (Some(used), Some(total)) = (s.mem_used_mb, s.mem_total_mb) {
+                chips = chips.child(chip(theme::sky(), format!("RAM {used}/{total} MB")));
+            }
+            if let Some(ma) = s.battery_current_ma {
+                chips = chips.child(chip(p.text_dim, format!("{ma} mA")));
+            }
+        } else {
+            chips = chips.child(hint(&p, "Sampling CPU / RAM…"));
+        }
+        let mut bars = h_flex().h(px(22.0)).gap(px(2.0)).items_end();
+        if let Some(h) = hist {
+            for s in h {
+                let pct = s.cpu_pct.unwrap_or(0.0).clamp(2.0, 100.0);
+                let col = if pct >= 80.0 {
+                    theme::rose()
+                } else if pct >= 50.0 {
+                    theme::amber()
+                } else {
+                    theme::emerald()
+                };
+                bars = bars.child(div().flex_1().min_w(px(3.0)).h(px(pct * 0.22)).rounded(px(1.5)).bg(col));
+            }
+        }
+        Some(
+            v_flex()
+                .gap_1()
+                .pt_1()
+                .border_t_1()
+                .border_color(alpha(p.border, 0.7))
+                .child(chips)
+                .when(hist.is_some_and(|h| !h.is_empty()), |el| el.child(bars))
+                .into_any_element(),
+        )
     }
 
     fn render_clipboard(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

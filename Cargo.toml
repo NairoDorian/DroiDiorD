@@ -26,35 +26,35 @@ droidiord-update = { path = "crates/droidiord-update" }
 droidiord-mirror = { path = "crates/droidiord-mirror" }
 brand = { path = "crates/brand" }
 
-# UI: one dependency re-exporting GPUI (gpui-pre 0.3.16), the platform layer and the
+# UI: one dependency re-exporting GPUI (gpui 0.3.0), the platform layer and the
 # styled components. Pinned exactly: GPUI moves only together with gpui-kit (the rule
 # NodeVibeCode settled on, its D-13).
-gpui-kit = "=0.13.0"
+gpui-kit = "=1.2.0"
 
 # Async runtime for process spawning and stdout/stderr streaming. GPUI's own executor is
 # not tokio, so the core owns a small tokio runtime and the UI awaits its JoinHandles.
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "process", "io-util", "time", "sync", "macros", "fs", "net"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "process", "io-util", "time", "sync", "macros", "fs", "net"] }
 
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-anyhow = "1.0.104"
-thiserror = "2.0.21"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-chrono = { version = "0.4.45", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+anyhow = "1.0.105"
+thiserror = "2.0.27"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 sha2 = "0.11.3"
 directories = "6.0.0"
 
 # LAN discovery + QR pairing.
-mdns-sd = "0.22.1"
+mdns-sd = "0.23.1"
 qrcode = { version = "0.15.0", default-features = false }
-rand = "0.10.2"
+rand = "0.10.5"
 
 # Downloads (scrcpy binaries, app updates). rustls: no system OpenSSL.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
-zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
-flate2 = "1.1.10"
-tar = "0.4.46"
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "json", "stream"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+flate2 = "1.2.0"
+tar = "0.4.47"
 
 # Durable storage (presets, device profiles, history, DeX shell).
 rusqlite = { version = "0.44.0", features = ["bundled"] }
@@ -85,12 +85,12 @@ split-debuginfo = "unpacked"
 resvg = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
-gpui-pre = { opt-level = 3 }
-gpui-pre-platform = { opt-level = 3 }
-gpui-pre-windows = { opt-level = 3 }
-gpui-pre-d3d11 = { opt-level = 3 }
-gpui-pre-wgpu = { opt-level = 3 }
-gpui-pre-sum-tree = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui_platform_windows = { opt-level = 3 }
+gpui_renderer_d3d11 = { opt-level = 3 }
+gpui_renderer_wgpu = { opt-level = 3 }
+gpui_sum_tree = { opt-level = 3 }
 png = { opt-level = 3 }
 fdeflate = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }

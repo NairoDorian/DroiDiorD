@@ -197,15 +197,32 @@ pub async fn get_telemetry(serial: &str) -> Result<DeviceTelemetry> {
     })
 }
 
+/// Parse `"1080x2400"` into `(1080, 2400)`.
+pub fn parse_resolution(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once('x')?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 /// Physical screen size in pixels (`wm size`), when the device reports it.
 pub async fn screen_size(serial: &str) -> Result<Option<(u32, u32)>> {
     let adb = require_adb()?;
     let size = adb_lossy(&adb, serial, &["shell", "wm", "size"]).await;
-    Ok(size
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("Physical size:"))
-        .and_then(|s| s.trim().split_once('x'))
-        .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?))))
+    Ok(size.lines().find_map(|l| l.trim().strip_prefix("Physical size:")).and_then(parse_resolution))
+}
+
+/// Maps normalized `(0.0..=1.0, 0.0..=1.0)` coordinates onto each device's actual screen size and taps.
+pub async fn send_tap_normalized(serial: &str, nx: f32, ny: f32, known_res: Option<(u32, u32)>) -> Result<()> {
+    let (w, h) = match known_res {
+        Some((w, h)) if w > 0 && h > 0 => (w, h),
+        _ => screen_size(serial)
+            .await?
+            .ok_or_else(|| Error::other(format!("could not read screen size for {serial}")))?,
+    };
+    let x = (nx.clamp(0.0, 1.0) * (w.saturating_sub(1)) as f32).round() as u32;
+    let y = (ny.clamp(0.0, 1.0) * (h.saturating_sub(1)) as f32).round() as u32;
+    send_tap(serial, x, y).await
 }
 
 /// Read the device clipboard. Empty when the device refuses (Android 10+
@@ -356,5 +373,13 @@ Current Battery Service state:
         assert_eq!(b.voltage_mv, Some(3850));
         assert_eq!(b.health.as_deref(), Some("Overheat"));
         assert_eq!(b.plugged.as_deref(), Some("Battery"));
+    }
+
+    #[test]
+    fn parses_screen_resolution() {
+        assert_eq!(parse_resolution("1080x2400"), Some((1080, 2400)));
+        assert_eq!(parse_resolution(" 1440x3120 "), Some((1440, 3120)));
+        assert_eq!(parse_resolution("0x100"), None);
+        assert_eq!(parse_resolution("bad"), None);
     }
 }

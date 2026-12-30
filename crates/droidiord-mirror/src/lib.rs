@@ -2,6 +2,7 @@
 //! the video, so phone screens and app windows render inside GPUI windows
 //! instead of separate scrcpy.exe windows. No UI code lives here.
 
+pub mod audio;
 pub mod decode;
 pub mod keys;
 pub mod proto;

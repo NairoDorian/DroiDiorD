@@ -6,8 +6,8 @@ Mirror, manage, and run Android apps as resizable desktop windows — with zero 
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](https://www.rust-lang.org/)
-[![UI: GPUI](https://img.shields.io/badge/UI-GPUI%20%28gpui--kit%200.13%29-0ea5e9.svg)](https://github.com/longbridge/gpui-kit)
-[![scrcpy 5.x](https://img.shields.io/badge/scrcpy-5.0%2B%20%28floor%203.3.4%29-22c55e.svg)](https://github.com/Genymobile/scrcpy)
+[![UI: GPUI](https://img.shields.io/badge/UI-GPUI%20%28gpui--kit%201.2%29-0ea5e9.svg)](https://github.com/longbridge/gpui-kit)
+[![scrcpy 5.2](https://img.shields.io/badge/scrcpy-5.2%20%28floor%203.3.4%29-22c55e.svg)](https://github.com/Genymobile/scrcpy)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-6366f1.svg)](#status--roadmap)
 
 <p align="center">
@@ -26,7 +26,7 @@ Most Android-desktop suites fall into one of two camps: **closed-source** apps t
 
 - **Native Rust + GPUI, single GPU surface:** Desktop Mode renders every Android app window as a cached GPUI view on one GPU surface — so a video frame repaints only its own pane while the desktop and sibling panes are reused.
 - **No forced installs on the phone:** Connect any Android device with USB or Wi-Fi debugging and start immediately. Optional phone-side helpers are strictly progressive and transparent (see [3-Tier Device Architecture](#3-tier-device-architecture)).
-- **Dual-engine pragmatism:** DroiDiorD includes its own built-in scrcpy-server protocol client (`droidiord-mirror`, Media Foundation H.264 decode to BGRA) for embedded Desktop Mode panes and instant frame screenshots, while keeping official `scrcpy.exe` for full CLI parity, audio forwarding, and video recording.
+- **Dual-engine pragmatism:** DroiDiorD includes its own built-in scrcpy-server protocol client (`droidiord-mirror`, Media Foundation H.264 decode to BGRA, **off-screen decoder parking**, **built-in 48 kHz stereo WASAPI audio with ±0.5% clock-drift resampling**, **in-process WinRT OCR `Alt+C` with scroll-stitching**, **`Ctrl+Wheel` pinch-to-zoom**, **gaming keymapper `Alt+K` + WASD HUD**, **touch macro recorder & replay**, screen-off, always-on-top, opacity, **click-through Ghost mode `Ctrl+Alt+Shift+G`**, **live FPS/resolution telemetry**, and instant PNG screenshots) for embedded Desktop Mode panes and standalone app windows, while keeping official `scrcpy.exe` for full CLI parity (`v5.2` flags included) and video recording.
 - **Built-in safety & reliability:** Enforces the `scrcpy` **3.3.4** security floor (`CVE-2025-34449`), flags known-bad Platform Tools **36.0.1** (Windows push/pull truncation), verifies downloads against GitHub `SHA256SUMS`, never kills the shared `adb` server, and supports Ed25519-signed update lanes with automatic `.previous/` rollback.
 - **Local-only privacy:** Zero accounts, zero analytics, zero cloud relays. Network traffic happens only when checking updates or downloading official `scrcpy`/`adb` releases.
 
@@ -77,7 +77,7 @@ Jump to any tab, start/stop mirroring, snap or arrange windows, launch the conne
 
 ### Apps Manager & Per-App Controls
 
-Auto-loads installed packages with **real Android icons and launcher names** sorted ahead of internal overlays. Open any app in its own virtual-display window, mirror with `--start-app`, **Record in window** (`--record=<path>`), pin to desktop/taskbar, toggle **per-app audio mute** (`cmd appops set <pkg> PLAY_AUDIO ignore|allow`), launch on phone, force-stop, clear data, or uninstall.
+Auto-loads installed packages with **real Android icons and launcher names** sorted ahead of internal overlays, plus a **Work Profile / multi-user picker** when multiple Android profiles exist. Open any app in its own virtual-display window, mirror with `--start-app`, **Record in window** (`--record=<path>`), pin to desktop/taskbar, toggle **per-app audio mute** (`cmd appops set <pkg> PLAY_AUDIO ignore|allow`), launch on phone, force-stop, clear data, or uninstall.
 
 <p align="center">
   <img src="docs/screenshots/apps-manager.png" alt="DroiDiorD Apps Manager showing 18 Android launcher apps with real icons and Window, Mirror, Pin, Mute, and overflow controls" width="100%">
@@ -97,7 +97,7 @@ Browse device storage cleanly with GPUI's virtualized `uniform_list` (handles th
 
 ### Multi-Device Wall
 
-Select multiple online devices to preview live screen captures, tile & mirror all at once, broadcast navigation/media/volume/power keys, run batch screenshots/APK installs/pushes, or execute a single `adb shell` command across every selected device.
+Select multiple online devices to preview live screen captures (with optional **4 s auto-refresh**), tile & mirror all at once, broadcast navigation/media/volume/power keys or **PC clipboard** concurrently, toggle **Sync tap** (click any preview to broadcast a resolution-normalized tap across heterogeneous devices), **replay saved touch macros** across the fleet, run batch screenshots/APK installs/pushes (with automatic `SCAN_FILE` media indexing), or execute a single `adb shell` command across every selected device in parallel.
 
 <p align="center">
   <img src="docs/screenshots/device-wall.png" alt="DroiDiorD Device Wall showing live Android 15 screenshot preview, broadcast controls, and batch shell" width="100%">
@@ -137,8 +137,12 @@ Based on source reviews and published documentation in [`docs/ANDROID-DEX-GAP.md
 | Connection doctor (`--doctor`) + Platform-Tools policy | **Yes** | No | No | Partial | No | No |
 | Wireless QR pairing + mDNS + headless AVD start | **Yes** | Partial | Manual | Yes | Manual | Wireless DeX |
 | Ed25519-signed update lanes + rollback | **Yes** | Auto-update | No | Yes | No | OS updates |
-| Gaming keymapper (WASD / FPS mouse lock) | *Planned* | Yes | No | No | **Yes** | No |
-| Audio inside embedded panes | *Via `scrcpy.exe` today* | Yes | Yes | Yes | Yes | Yes |
+| Gaming keymapper (WASD / tap / swipe + HUD) | **Yes (built-in, `Alt+K`)** | Yes | No | No | **Yes** | No |
+| Touch macro recorder & fleet replay | **Yes** | No | No | No | Partial | No |
+| Live device CPU/RAM/mA profiler sparkline | **Yes (opt-in 3 s)** | No | No | No | No | No |
+| Live `uniform_list` logcat viewer & scrolling screenshots | **Yes** | Partial | CLI only | Partial | No | Partial |
+| Local stdio MCP server (`--mcp --readonly`, OTP/card redaction) | **Yes** | No | No | No | No | No |
+| Audio inside embedded panes | **Yes (WASAPI + drift resample)** | Yes | Yes | Yes | Yes | Yes |
 | Platforms | **Windows** *(Linux/macOS planned)* | Win / Mac / Linux | Win / Mac / Linux | Win / Mac / Linux | Win / Mac / Linux | Galaxy / Win |
 
 ---
@@ -164,6 +168,8 @@ DroiDiorD never forces an APK onto your phone to mirror or manage it. Each tier 
 | `Ctrl+Alt+Shift+D` | Show / bring main window to front |
 | `Ctrl+Alt+Shift+M` | Start or stop mirroring the selected device |
 | `Ctrl+Alt+Shift+S` | Save a screenshot of the selected device |
+| `Ctrl+Alt+Shift+G` | Exit Ghost click-through mode on phone windows |
+| `Ctrl+Alt+Shift+N` | Switch to the next connected Android device |
 
 ### App & Desktop Mode Shortcuts
 
@@ -178,7 +184,10 @@ DroiDiorD never forces an APK onto your phone to mirror or manage it. Each tier 
 | `Ctrl+Shift+M` / `Ctrl+Shift+X` | Start / stop mirroring |
 | `Ctrl+Shift+S` | Take screenshot |
 | `Ctrl+B` | Toggle device sidebar |
-| `Ctrl+1`–`6` | Switch tabs (Mirror, Desktop, Apps, Files, Device wall, Settings) |
+| `Ctrl+1`–`7` | Switch tabs (Mirror, Desktop, Apps, Files, Device wall, Audio / Mic, Settings) |
+| `Alt+C` / `Alt+R` | Copy screen text via in-process OCR (scroll-stitched) / reset OCR buffer |
+| `Alt+K` | Cycle built-in gaming keymap overlay (Off / MOBA / FPS / Platformer) |
+| `Ctrl+Wheel` | Two-finger pinch-to-zoom in built-in phone window |
 | `Ctrl+`` ` `` | Toggle log dock |
 | `Ctrl+,` | Open Settings |
 | `Esc` | Close active overlay, menu, palette, or dialog |
@@ -199,10 +208,42 @@ The toolchain is pinned to a dated nightly (`rust-toolchain.toml`); `rustup` ins
 ### CLI Flags
 
 ```sh
-droidiord --doctor     # read-only environment, scrcpy/adb policy, port 5037 & device check
-droidiord --install    # per-user install (no admin) into %LOCALAPPDATA%\Programs\DroiDiorD
-droidiord --uninstall  # removes the per-user install (verified against install record)
+droidiord --doctor          # read-only environment, scrcpy/adb policy, port 5037 & device check
+droidiord --mcp --readonly  # local stdio MCP server (15 read-only tools, OTP/card redaction)
+droidiord --mcp             # local stdio MCP server (+10 guarded control tools, blocks payment/auth apps)
+droidiord --install         # per-user install (no admin) into %LOCALAPPDATA%\Programs\DroiDiorD
+droidiord --uninstall       # removes the per-user install (verified against install record)
 ```
+
+Use **Settings › Diagnostics › Copy MCP config** to copy ready-to-paste `mcpServers` JSON for Claude Desktop, Cursor, or Antigravity:
+
+```json
+{
+  "mcpServers": {
+    "droidiord": {
+      "command": "C:\\Users\\<you>\\AppData\\Local\\Programs\\DroiDiorD\\droidiord.exe",
+      "args": ["--mcp", "--readonly"]
+    }
+  }
+}
+```
+
+---
+
+### Audio / Mic Tab & Windows Virtual Microphone (SAR)
+
+Turn any connected Android phone into a real, custom-named **Windows microphone** for Discord, OBS, Zoom, or Teams using the official WHCP-signed [Synchronous Audio Router](https://github.com/eiz/SynchronousAudioRouter/releases) driver (`v0.14.0+`, Secure Boot compatible, MIT Rust kernel driver — no GPL code vendored, no forced installs). Features:
+
+- **One-click SAR auto-download & auto-update:** Checks GitHub Releases automatically, verifies `SHA256SUMS.txt` (fail closed), detects the installed version, and runs the official signed MSI (`REQUIREADMINUSER=Any`).
+- **Custom-named & live-renamable virtual mic:** Create, stop, or live-rename the Windows recording endpoint (up to 63 UTF-16 characters), choose `48 kHz` / `44.1 kHz` and Stereo/Mono; active streams seamlessly re-route to the updated endpoint.
+- **Live VU meter & lock-free mic DSP:** 16-segment peak/RMS signal meter, `Phone Audio In` / `Windows App Listening` activity LEDs, soft-limited **mic boost (`50–200%`)**, and **noise gate** (80 ms smooth hold).
+- **Full `Micpy` workflow:** 4 latency presets (`10ms RAW`, `25ms Game`, `50ms Bal`, `120ms Hi-Fi`), all 11 `scrcpy --audio-source` modes, `raw`/`opus`/`aac`/`flac` codecs, bitrate and buffer tuning, `--no-window` / `--require-audio` / `--stay-awake` / `--turn-screen-off` / `--audio-dup` / `--power-off-on-close`, and codec-matched `--record` capture.
+- **Per-app Windows routing, tray toggle & WASAPI volume:** Live `ISimpleAudioVolume` volume slider and mute, system tray **Phone mic stream** toggle, sidebar right-click **Use as PC microphone**, active/all render & capture endpoint lists, WinRT `AudioPolicyConfig` per-process routing (auto-cleaned on exit), and one-click **Open Windows Volume Mixer**.
+
+### Always Up-to-Date `scrcpy` & Custom Path Picker
+
+- Automatic semver-aware update checks against `Genymobile/scrcpy` (latest: **`v5.2`**) with header update pill and opt-in **Auto-update managed scrcpy on start** toggle.
+- Native **Browse scrcpy…** (direct `scrcpy.exe` with automatic sibling `adb.exe` lookup), **Browse folder…**, and **Reset** buttons plus live source badges (`Custom path`, `Managed install`, `System PATH`).
 
 ---
 
@@ -255,12 +296,12 @@ docs/REFERENCES.md        lessons learned from 60+ open-source reference project
 
 ## Status & Roadmap
 
-Active development, currently **Windows-first** with **163 passing unit tests**. Next major milestones tracked in [`docs/PLAN.md`](docs/PLAN.md):
+Active development, currently **Windows-first**. Next major milestones tracked in [`docs/PLAN.md`](docs/PLAN.md):
 
-- Audio playback directly inside built-in Desktop Mode panes (today audio streams via `scrcpy.exe`).
+- D3D11 zero-copy NV12 decode & GPU conversion + oldest-first pacing.
+- Phone-as-webcam via `scrcpy` camera mode + `IMFVirtualCamera`.
+- Optional iOS 27+ support via pure-Rust `idevice` (MIT) — design notes in [`docs/research/DEC-2026-ECOSYSTEM-SURVEY.md`](docs/research/DEC-2026-ECOSYSTEM-SURVEY.md).
 - Linux & macOS windowing/build lanes.
-- QtScrcpy-compatible gaming keymapper and synchronized multi-device tap/swipe.
-- Dedicated virtualized logcat tab.
 - Release signing key generation and automated GitHub Releases publishing.
 
 ---

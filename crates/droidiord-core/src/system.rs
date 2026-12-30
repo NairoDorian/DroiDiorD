@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::process::tokio_command;
-use crate::scrcpy::resolve_binary;
+use crate::scrcpy::{BinarySource, resolve_binary, resolve_binary_with_source};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -14,10 +14,12 @@ pub struct ToolInfo {
     #[serde(default)]
     pub detail: Option<String>,
     pub path: Option<String>,
+    #[serde(default)]
+    pub source: Option<BinarySource>,
 }
 
 async fn tool_info(name: &str, version_args: &[&str]) -> ToolInfo {
-    let Some(path) = resolve_binary(name, None) else {
+    let Some((path, source)) = resolve_binary_with_source(name, None) else {
         return ToolInfo::default();
     };
     let (version, detail) = tokio_command(&path.display().to_string())
@@ -33,7 +35,7 @@ async fn tool_info(name: &str, version_args: &[&str]) -> ToolInfo {
             (first, second)
         })
         .unwrap_or((None, None));
-    ToolInfo { found: true, version, detail, path: Some(path.display().to_string()) }
+    ToolInfo { found: true, version, detail, path: Some(path.display().to_string()), source: Some(source) }
 }
 
 /// `scrcpy --version`, first line (`scrcpy 5.0.1 <https://…>`).
@@ -246,7 +248,31 @@ pub async fn run_doctor(devices: &[crate::adb::Device]) -> Vec<DoctorCheck> {
     if data_dir_writable {
         let _ = std::fs::remove_file(&probe);
     }
-    evaluate_doctor(&scrcpy, &adb, adb_port_open, data_dir_writable, crate::portable::is_portable(), devices)
+    #[allow(unused_mut)]
+    let mut checks =
+        evaluate_doctor(&scrcpy, &adb, adb_port_open, data_dir_writable, crate::portable::is_portable(), devices);
+    #[cfg(windows)]
+    {
+        let (sar_ok, sar_ver) = tokio::task::spawn_blocking(|| {
+            (crate::mic::sar::sar_available(), crate::mic::sar_installer::detect_installed_sar_version())
+        })
+        .await
+        .unwrap_or((false, None));
+        if sar_ok {
+            let title = match sar_ver {
+                Some(v) => format!("Synchronous Audio Router (SAR v{v}) virtual mic driver ready"),
+                None => "Synchronous Audio Router (SAR) virtual mic driver ready".to_string(),
+            };
+            checks.push(doctor_check(DoctorLevel::Ok, title, None));
+        } else {
+            checks.push(doctor_check(
+                DoctorLevel::Warn,
+                "Synchronous Audio Router (SAR) driver not installed (optional for Windows virtual mic)",
+                Some("Auto-install from Audio / Mic tab or Settings -> scrcpy, adb & SAR."),
+            ));
+        }
+    }
+    checks
 }
 
 pub fn format_doctor_report(checks: &[DoctorCheck]) -> String {
@@ -270,6 +296,74 @@ pub fn format_doctor_report(checks: &[DoctorCheck]) -> String {
         (f, _) => format!("\n{f} problem{} found.\n", if f == 1 { "" } else { "s" }),
     });
     s
+}
+
+/// Scrubs personal paths, non-loopback IPv4 addresses, and explicit device
+/// serials from diagnostics text before sharing in bug reports (pattern learned
+/// from `Derrors/iphone-control` and `HyunSeob/iphone-cli`).
+pub fn redact_diagnostics(text: &str, serials: &[String]) -> String {
+    let mut out = text.to_string();
+    // Explicit device serials first (longest first so substrings don't break longer IDs).
+    let mut sorted: Vec<&str> = serials.iter().map(String::as_str).filter(|s| s.len() >= 4).collect();
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for serial in sorted {
+        out = out.replace(serial, "<serial>");
+    }
+    out = redact_home_prefix(&out, "C:\\Users\\", '\\', "<user>");
+    out = redact_home_prefix(&out, "C:/Users/", '/', "<user>");
+    out = redact_home_prefix(&out, "/home/", '/', "<user>");
+    out = redact_home_prefix(&out, "/Users/", '/', "<user>");
+    redact_ipv4(&out)
+}
+
+fn redact_home_prefix(input: &str, prefix: &str, sep: char, replacement: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = prefix.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(&needle) {
+        let start = pos + rel;
+        out.push_str(&input[pos..start + prefix.len()]);
+        let name_start = start + prefix.len();
+        let name_end = input[name_start..]
+            .find(|c: char| c == sep || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
+            .map_or(input.len(), |i| name_start + i);
+        if name_end > name_start {
+            out.push_str(replacement);
+        }
+        pos = name_end;
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn redact_ipv4(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let token = &input[start..i];
+            let valid_ip = {
+                let parts: Vec<&str> = token.split('.').collect();
+                parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
+            };
+            if valid_ip && token != "127.0.0.1" {
+                out.push_str("<ip>");
+            } else {
+                out.push_str(token);
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -359,12 +453,14 @@ mod tests {
             version: Some("scrcpy 5.0.1 <https://github.com/Genymobile/scrcpy>".into()),
             detail: None,
             path: Some("scrcpy.exe".into()),
+            source: Some(BinarySource::Managed),
         };
         let adb = ToolInfo {
             found: true,
             version: Some("Android Debug Bridge version 1.0.41".into()),
             detail: Some("Version 37.0.1-15733141".into()),
             path: Some("adb.exe".into()),
+            source: Some(BinarySource::Managed),
         };
         let online = crate::adb::Device {
             serial: "emulator-5554".into(),
@@ -387,5 +483,20 @@ mod tests {
         let bad = evaluate_doctor(&bad_scrcpy, &bad_adb, false, false, true, &[unauth]);
         assert_eq!(bad.iter().filter(|c| c.level == DoctorLevel::Fail).count(), 4);
         assert_eq!(bad.iter().filter(|c| c.level == DoctorLevel::Warn).count(), 1);
+    }
+
+    #[test]
+    fn redacts_homes_ips_and_serials_while_keeping_loopback() {
+        let raw = r#"path=C:\Users\Alice\AppData\Local\x unix=/home/bob/data adb=127.0.0.1:5037 wifi=192.168.1.44:5555 serial=R58M123456"#;
+        let out = redact_diagnostics(raw, &["R58M123456".into()]);
+        assert!(!out.contains("Alice"));
+        assert!(!out.contains("bob"));
+        assert!(!out.contains("192.168.1.44"));
+        assert!(!out.contains("R58M123456"));
+        assert!(out.contains("127.0.0.1:5037"));
+        assert!(out.contains("C:\\Users\\<user>"));
+        assert!(out.contains("/home/<user>"));
+        assert!(out.contains("<ip>:5555"));
+        assert!(out.contains("<serial>"));
     }
 }

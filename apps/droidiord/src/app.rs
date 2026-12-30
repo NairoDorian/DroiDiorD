@@ -4,7 +4,7 @@
 
 use crate::updates::UpdatePhase;
 use droidiord_core::adb::Device;
-use droidiord_core::apps::InstalledApp;
+use droidiord_core::apps::{AndroidUser, InstalledApp};
 use droidiord_core::desktop::{DEFAULT_SHELL, DesktopShell};
 use droidiord_core::detect::DeviceCapabilities;
 use droidiord_core::device::DeviceTelemetry;
@@ -14,6 +14,7 @@ use droidiord_core::fallback::{self, Fallback};
 use droidiord_core::friendly;
 use droidiord_core::hotkeys::Hotkey;
 use droidiord_core::logbook::{Level, Logbook};
+use droidiord_core::logcat::{LogcatBuffer, LogcatHandle, LogcatLevel};
 use droidiord_core::presets::{self, DeviceProfile, Preset};
 use droidiord_core::reconnect::{ReconnectAction, ReconnectSchedule};
 use droidiord_core::scrcpy::{self, ScrcpyConfig};
@@ -59,6 +60,7 @@ gpui_kit::actions!(
         TabApps,
         TabFiles,
         TabWall,
+        TabAudio,
         TabSettings
     ]
 );
@@ -87,7 +89,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-3", TabApps, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-4", TabFiles, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-5", TabWall, Some(KEY_CONTEXT)),
-        KeyBinding::new("ctrl-6", TabSettings, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-6", TabAudio, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-7", TabSettings, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -98,11 +101,12 @@ pub enum Tab {
     Apps,
     Files,
     Wall,
+    Audio,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [Tab::Mirror, Tab::Desktop, Tab::Apps, Tab::Files, Tab::Wall, Tab::Settings];
+    pub const ALL: [Tab; 7] = [Tab::Mirror, Tab::Desktop, Tab::Apps, Tab::Files, Tab::Wall, Tab::Audio, Tab::Settings];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -111,6 +115,7 @@ impl Tab {
             Tab::Apps => "Apps",
             Tab::Files => "Files",
             Tab::Wall => "Device wall",
+            Tab::Audio => "Audio / Mic",
             Tab::Settings => "Settings",
         }
     }
@@ -123,6 +128,7 @@ impl Tab {
             Tab::Apps => IconName::LayoutGrid,
             Tab::Files => IconName::FolderOpen,
             Tab::Wall => IconName::Grid2x2,
+            Tab::Audio => IconName::Mic,
             Tab::Settings => IconName::Settings,
         }
     }
@@ -150,6 +156,12 @@ impl WirelessTab {
             WirelessTab::Usb => "USB→Wi-Fi",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogDockTab {
+    App,
+    Logcat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +196,7 @@ pub struct Inputs {
     pub pair_code: Entity<InputState>,
     pub modal_name: Entity<InputState>,
     pub log_search: Entity<InputState>,
+    pub logcat_search: Entity<InputState>,
     pub app_search: Entity<InputState>,
     pub files_search: Entity<InputState>,
     pub alias: Entity<InputState>,
@@ -192,6 +205,11 @@ pub struct Inputs {
     pub options_filter: Entity<InputState>,
     pub bin_dir: Entity<InputState>,
     pub console_args: Entity<InputState>,
+    pub mic_virtual_name: Entity<InputState>,
+    pub mic_buffer: Entity<InputState>,
+    pub mic_output_buffer: Entity<InputState>,
+    pub mic_record_file: Entity<InputState>,
+    pub mic_extra_args: Entity<InputState>,
 }
 
 pub struct DroidApp {
@@ -206,9 +224,14 @@ pub struct DroidApp {
     pub running: HashSet<String>,
     pub profiles: HashMap<String, DeviceProfile>,
     pub telemetry: HashMap<String, DeviceTelemetry>,
+    pub perf_watch: bool,
+    pub perf_history: HashMap<String, std::collections::VecDeque<droidiord_core::perf::DevicePerf>>,
+    pub perf_inflight: HashSet<String>,
     pub caps: HashMap<String, DeviceCapabilities>,
     pub probing: HashSet<String>,
     pub device_apps: HashMap<String, Vec<InstalledApp>>,
+    pub device_users: HashMap<String, Vec<AndroidUser>>,
+    pub selected_user: HashMap<String, u32>,
     pub apps_loading: HashSet<String>,
 
     // Session.
@@ -229,6 +252,8 @@ pub struct DroidApp {
     pub scrcpy_info: Option<ToolInfo>,
     pub adb_info: Option<ToolInfo>,
     pub download: Option<(String, u8)>,
+    pub tools_update: Option<droidiord_core::binaries::ToolsUpdate>,
+    pub auto_update_scrcpy: bool,
 
     // Wireless.
     pub wireless_open: bool,
@@ -257,7 +282,13 @@ pub struct DroidApp {
     pub last_deactivated: Option<Instant>,
     pub logs: Logbook,
     pub log_open: bool,
+    pub log_tab: LogDockTab,
     pub log_level: Option<Level>,
+    pub logcat: LogcatBuffer,
+    pub logcat_serial: Option<String>,
+    pub logcat_handle: Option<LogcatHandle>,
+    pub logcat_paused: bool,
+    pub logcat_level: Option<LogcatLevel>,
     pub sidebar_open: bool,
     pub desk_side_open: bool,
     pub desk_drawer_open: bool,
@@ -269,6 +300,8 @@ pub struct DroidApp {
     // Desktop mode.
     pub shell: DesktopShell,
     pub dex_windows: Vec<DexWindow>,
+    pub dex_launches: HashMap<String, Vec<droidiord_core::dex::DexLaunch>>,
+    pub macros: Vec<droidiord_core::macros::TouchMacro>,
     /// Open windows of the built-in engine.
     pub app_windows: Vec<crate::phone_window::AppWindow>,
     /// Desktop side panel: each device's notifications and what it plays.
@@ -290,8 +323,27 @@ pub struct DroidApp {
     // Device wall.
     pub wall_selection: HashSet<String>,
     pub wall_user_cleared: bool,
+    pub wall_sync_tap: bool,
+    pub wall_auto_refresh: bool,
+    pub wall_preview_inflight: HashSet<String>,
     pub previews: HashMap<String, Arc<Image>>,
     pub wall_results: Vec<(String, Result<String, String>)>,
+
+    // Audio / Mic & SAR Virtual Microphone.
+    pub mic_config: droidiord_core::mic::MicConfig,
+    pub mic_running: bool,
+    pub mic_pid: Option<u32>,
+    pub mic_serial: Option<String>,
+    pub sar_available: Option<bool>,
+    pub sar_version: Option<String>,
+    pub sar_update: Option<droidiord_core::mic::sar_installer::SarUpdate>,
+    pub sar_download: Option<(String, u8)>,
+    pub sar_telemetry: droidiord_core::mic::sar::SarTelemetry,
+    pub virtual_mic: droidiord_core::mic::sar::VirtualMicStatus,
+    pub audio_render_devices: Vec<String>,
+    pub audio_capture_devices: Vec<String>,
+    pub audio_show_all_devices: bool,
+    pub mic_volume_slider: Entity<gpui_kit::component::slider::SliderState>,
 
     // Settings.
     pub update: UpdatePhase,
@@ -332,6 +384,15 @@ impl DroidApp {
         let collapsed: Vec<String> =
             store.setting_or("options.collapsed", schema::DEFAULT_COLLAPSED.iter().map(|s| s.to_string()).collect());
         let update_settings: droidiord_update::UpdateSettings = store.setting_or("updates", Default::default());
+        let auto_update_scrcpy: bool = store.setting_or("tools.auto_update_scrcpy", false);
+        let mic_config: droidiord_core::mic::MicConfig = store.setting_or("mic_config", Default::default());
+        let mic_volume_slider = cx.new(|_| {
+            gpui_kit::component::slider::SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(f32::from(mic_config.volume.min(100)))
+        });
 
         let input = |window: &mut Window, cx: &mut Context<Self>, placeholder: &str, value: &str| {
             let placeholder = placeholder.to_string();
@@ -345,6 +406,7 @@ impl DroidApp {
             pair_code: input(window, cx, "6-digit pairing code", ""),
             modal_name: input(window, cx, "Name", ""),
             log_search: input(window, cx, "Search logs…", ""),
+            logcat_search: input(window, cx, "Filter tag, message, or PID…", ""),
             app_search: input(window, cx, "Search apps or package names…", ""),
             files_search: input(window, cx, "Filter files in this folder…", ""),
             alias: input(window, cx, "Nickname, e.g. Work phone", ""),
@@ -354,15 +416,41 @@ impl DroidApp {
             bin_dir: input(
                 window,
                 cx,
-                "Folder holding scrcpy and adb (empty = managed install)",
+                "Folder or path to scrcpy.exe (empty = managed install, then PATH)",
                 custom_bin.as_deref().unwrap_or(""),
             ),
             console_args: input(window, cx, "devices -l", "devices -l"),
+            mic_virtual_name: input(
+                window,
+                cx,
+                &droidiord_core::mic::sar::default_virtual_mic_name(),
+                &mic_config.virtual_mic_name,
+            ),
+            mic_buffer: input(window, cx, "50", &mic_config.audio_buffer.to_string()),
+            mic_output_buffer: input(window, cx, "10", &mic_config.audio_output_buffer.to_string()),
+            mic_record_file: input(
+                window,
+                cx,
+                "Optional recording path (.opus / .m4a / .flac / .mkv)",
+                mic_config.record_file.as_deref().unwrap_or(""),
+            ),
+            mic_extra_args: input(
+                window,
+                cx,
+                "Optional extra scrcpy flags",
+                mic_config.extra_args.as_deref().unwrap_or(""),
+            ),
         };
 
         let mut subscriptions = Vec::new();
         // Re-render on typing for the inputs that filter what is shown.
-        for state in [&inputs.log_search, &inputs.app_search, &inputs.files_search, &inputs.options_filter] {
+        for state in [
+            &inputs.log_search,
+            &inputs.logcat_search,
+            &inputs.app_search,
+            &inputs.files_search,
+            &inputs.options_filter,
+        ] {
             subscriptions.push(cx.subscribe(state, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -413,6 +501,71 @@ impl DroidApp {
                 this.confirm_modal(window, cx);
             }
         }));
+        subscriptions.push(cx.subscribe_in(
+            &inputs.mic_virtual_name,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.mic_config.virtual_mic_name = state.read(cx).value().to_string();
+                    this.save_mic_config();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.apply_or_rename_virtual_mic(window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(&inputs.mic_buffer, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Ok(ms) = state.read(cx).value().trim().parse::<u32>()
+            {
+                this.mic_config.audio_buffer = ms.clamp(1, 5000);
+                this.save_mic_config();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&inputs.mic_output_buffer, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Ok(ms) = state.read(cx).value().trim().parse::<u32>()
+            {
+                this.mic_config.audio_output_buffer = ms.clamp(1, 5000);
+                this.save_mic_config();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&inputs.mic_record_file, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let raw = state.read(cx).value().trim().to_string();
+                this.mic_config.record_file = (!raw.is_empty()).then_some(raw);
+                this.save_mic_config();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&inputs.mic_extra_args, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let raw = state.read(cx).value().trim().to_string();
+                this.mic_config.extra_args = (!raw.is_empty()).then_some(raw);
+                this.save_mic_config();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(
+            &mic_volume_slider,
+            window,
+            |this, _, event: &gpui_kit::component::slider::SliderEvent, window, cx| {
+                let val = match event {
+                    gpui_kit::component::slider::SliderEvent::Change(v) => v.end().round().clamp(0.0, 100.0) as u8,
+                    gpui_kit::component::slider::SliderEvent::Release(v) => v.end().round().clamp(0.0, 100.0) as u8,
+                };
+                if this.mic_config.volume != val {
+                    this.mic_config.volume = val;
+                    this.save_mic_config();
+                    this.push_live_mic_volume(window, cx);
+                    cx.notify();
+                }
+            },
+        ));
 
         // One text box per text, number and colour option.
         let mut option_inputs = Vec::new();
@@ -476,9 +629,14 @@ impl DroidApp {
             running: HashSet::new(),
             profiles,
             telemetry: HashMap::new(),
+            perf_watch: false,
+            perf_history: HashMap::new(),
+            perf_inflight: HashSet::new(),
             caps: HashMap::new(),
             probing: HashSet::new(),
             device_apps: HashMap::new(),
+            device_users: HashMap::new(),
+            selected_user: HashMap::new(),
             apps_loading: HashSet::new(),
             config,
             last_started: HashMap::new(),
@@ -494,6 +652,8 @@ impl DroidApp {
             scrcpy_info: None,
             adb_info: None,
             download: None,
+            tools_update: None,
+            auto_update_scrcpy,
             wireless_open: false,
             wireless_tab: WirelessTab::Connect,
             wireless_error: None,
@@ -514,7 +674,13 @@ impl DroidApp {
             last_deactivated: None,
             logs: Logbook::default(),
             log_open: false,
+            log_tab: LogDockTab::App,
             log_level: None,
+            logcat: LogcatBuffer::default(),
+            logcat_serial: None,
+            logcat_handle: None,
+            logcat_paused: false,
+            logcat_level: None,
             sidebar_open: true,
             desk_side_open: true,
             desk_drawer_open: false,
@@ -524,6 +690,8 @@ impl DroidApp {
             overrides_open: false,
             shell: DesktopShell::default(),
             dex_windows: Vec::new(),
+            dex_launches: HashMap::new(),
+            macros: Vec::new(),
             app_windows: Vec::new(),
             phone_feed: HashMap::new(),
             app_icons: HashMap::new(),
@@ -535,8 +703,25 @@ impl DroidApp {
             apps_include_system: false,
             wall_selection: HashSet::new(),
             wall_user_cleared: false,
+            wall_sync_tap: false,
+            wall_auto_refresh: false,
+            wall_preview_inflight: HashSet::new(),
             previews: HashMap::new(),
             wall_results: Vec::new(),
+            mic_config,
+            mic_running: false,
+            mic_pid: None,
+            mic_serial: None,
+            sar_available: None,
+            sar_version: None,
+            sar_update: None,
+            sar_download: None,
+            sar_telemetry: Default::default(),
+            virtual_mic: Default::default(),
+            audio_render_devices: Vec::new(),
+            audio_capture_devices: Vec::new(),
+            audio_show_all_devices: false,
+            mic_volume_slider,
             update: UpdatePhase::NotChecked,
             update_settings,
             update_gen: 0,
@@ -555,6 +740,7 @@ impl DroidApp {
         app.show_advanced = app.store.setting_or("options.advanced", false);
         app.sidebar_open = app.store.setting_or("ui.sidebar", true);
         app.desk_side_open = app.store.setting_or("ui.desk_side", true);
+        app.macros = app.store.setting_or("macros", Vec::new());
         app.shell = app.store.shell_for(None);
         droidiord_core::hotkeys::start(&app.core);
         app.start_tray(window, cx);
@@ -609,9 +795,61 @@ impl DroidApp {
                 }
             }
         });
+        // Live performance profiler (3 s) and Device Wall auto-refresh (4 s): idle when toggled off.
+        let perf_tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let alive = this.update_in(cx, |app, window, cx| {
+                    if app.perf_watch
+                        && let Some(serial) = app.selected.clone()
+                        && app.devices.iter().any(|d| d.serial == serial && d.is_online())
+                    {
+                        app.sample_perf(serial, window, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let wall_tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let alive = this.update_in(cx, |app, window, cx| {
+                    if app.wall_auto_refresh && app.tab == Tab::Wall && !app.desk.on {
+                        for serial in app.wall_targets() {
+                            app.refresh_preview(serial, window, cx);
+                        }
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let sar_meter_tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let alive = this.update_in(cx, |app, _, cx| {
+                    if app.virtual_mic.active && app.tab == Tab::Audio && !app.desk.on {
+                        app.sar_telemetry = droidiord_core::mic::sar_telemetry(&app.core);
+                        cx.notify();
+                    } else if !app.virtual_mic.active && app.sar_telemetry.active {
+                        app.sar_telemetry = Default::default();
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
         app._tasks.push(pump);
         app._tasks.push(reconnect_tick);
         app._tasks.push(clock);
+        app._tasks.push(perf_tick);
+        app._tasks.push(wall_tick);
+        app._tasks.push(sar_meter_tick);
 
         if let Some(error) = store_error {
             window.push_notification(
@@ -627,6 +865,11 @@ impl DroidApp {
         app.refresh_tools(window, cx);
         app.refresh_devices(window, cx);
         app.find_local_targets(window, cx);
+        if app.update_settings.check_on_start {
+            app.check_tools_update(true, window, cx);
+            #[cfg(windows)]
+            app.check_sar_update(window, cx);
+        }
         crate::updates::on_start(&mut app, just_updated, window, cx);
         app
     }
@@ -764,9 +1007,44 @@ impl DroidApp {
                     self.download = Some((stage, percent));
                 }
             }
+            CoreEvent::SarDownload { stage, percent } => {
+                if stage == "ready" {
+                    self.sar_download = None;
+                } else {
+                    self.sar_download = Some((stage, percent));
+                }
+            }
             CoreEvent::Hotkey(key) => self.on_hotkey(key, window, cx),
             CoreEvent::PhoneChanged { serial } => self.on_phone_changed(serial, window, cx),
             CoreEvent::PhoneShared { serial } => self.on_phone_shared(serial, window, cx),
+            CoreEvent::LogcatBatch { serial, entries } => {
+                if !self.logcat_paused && self.logcat_serial.as_deref() == Some(serial.as_str()) {
+                    self.logcat.push_batch(entries);
+                }
+            }
+            CoreEvent::LogcatStopped { serial, reason } => {
+                if self.logcat_serial.as_deref() == Some(serial.as_str()) {
+                    self.logcat_handle = None;
+                    if let Some(reason) = reason {
+                        self.logs.push_with_level("logcat", &format!("{serial}: {reason}"), Level::Warn);
+                    }
+                }
+            }
+            CoreEvent::MicStatus { running, pid, serial } => {
+                self.mic_running = running;
+                self.mic_pid = pid;
+                self.mic_serial = serial;
+                self.sync_tray();
+            }
+            CoreEvent::VirtualMicChanged(status) => {
+                self.virtual_mic = status;
+                if !self.virtual_mic.active {
+                    self.sar_telemetry = Default::default();
+                }
+                if self.tab == Tab::Audio {
+                    self.refresh_audio_environment(window, cx);
+                }
+            }
         }
     }
 
@@ -785,6 +1063,17 @@ impl DroidApp {
 
     fn apply_devices(&mut self, devices: Vec<Device>, window: &mut Window, cx: &mut Context<Self>) {
         let online: HashSet<String> = devices.iter().filter(|d| d.is_online()).map(|d| d.serial.clone()).collect();
+        let went_offline: Vec<String> = self
+            .devices
+            .iter()
+            .filter(|d| d.is_online() && !online.contains(&d.serial))
+            .map(|d| d.serial.clone())
+            .collect();
+        for dropped in went_offline {
+            if let Some(launches) = self.dex_launches.get(&dropped).cloned().filter(|l| !l.is_empty()) {
+                self.reconnect.schedule_dex(&dropped, launches, Instant::now());
+            }
+        }
         let came_back: Vec<String> =
             online.iter().filter(|s| !self.devices.iter().any(|d| &d.serial == *s && d.is_online())).cloned().collect();
         let serials = |list: &[Device]| list.iter().map(|d| d.serial.clone()).collect::<HashSet<_>>();
@@ -857,6 +1146,23 @@ impl DroidApp {
                     self.info(window, cx, format!("{} is back: reconnecting the mirror…", self.device_label(&serial)));
                     self.start_mirror_with(*config, window, cx);
                 }
+                ReconnectAction::RestartDex { serial, launches } => {
+                    let count = launches.len();
+                    self.info(
+                        window,
+                        cx,
+                        format!("{} is back: relaunching {count} DeX window(s)…", self.device_label(&serial)),
+                    );
+                    for params in launches {
+                        let core = self.core.clone();
+                        self.run(
+                            window,
+                            cx,
+                            async move { droidiord_core::dex::launch_app(&core, params).await },
+                            |_, _, _, _| {},
+                        );
+                    }
+                }
                 ReconnectAction::GaveUp { serial } => {
                     self.warn(window, cx, format!("Gave up waiting for {} to come back.", self.device_label(&serial)));
                 }
@@ -869,6 +1175,9 @@ impl DroidApp {
             return;
         }
         self.selected = serial.clone();
+        if self.logcat_serial != serial {
+            self.stop_logcat();
+        }
         self.shell = self.store.shell_for(serial.as_deref());
         self.start_menu_open = false;
         self.open_folder = None;
@@ -914,6 +1223,9 @@ impl DroidApp {
     pub fn load_tab_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.poll_phone_feed(window, cx);
         self.load_files_if_needed(window, cx);
+        if self.tab == Tab::Audio && self.sar_available.is_none() {
+            self.refresh_audio_environment(window, cx);
+        }
         if self.tab == Tab::Settings && self.doctor_checks.is_none() {
             self.run_doctor(window, cx);
         }
@@ -960,6 +1272,35 @@ impl DroidApp {
         );
     }
 
+    pub fn sample_perf(&mut self, serial: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.perf_inflight.insert(serial.clone()) {
+            return;
+        }
+        let target = serial.clone();
+        self.run(
+            window,
+            cx,
+            async move { droidiord_core::perf::sample(&target, None).await },
+            move |app, result, _, _| {
+                app.perf_inflight.remove(&serial);
+                if let Ok(sample) = result {
+                    let hist = app.perf_history.entry(serial).or_default();
+                    while hist.len() >= 20 {
+                        hist.pop_front();
+                    }
+                    hist.push_back(sample);
+                }
+            },
+        );
+    }
+
+    pub fn save_macro(&mut self, m: droidiord_core::macros::TouchMacro) {
+        self.macros.retain(|existing| existing.id != m.id);
+        self.macros.insert(0, m);
+        self.macros.truncate(25);
+        let _ = self.store.set_setting("macros", &self.macros);
+    }
+
     pub fn refresh_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.run(
             window,
@@ -989,10 +1330,39 @@ impl DroidApp {
                     Ok(dir) => {
                         app.success(window, cx, format!("scrcpy and adb installed in {}", dir.display()));
                         app.refresh_tools(window, cx);
+                        app.check_tools_update(false, window, cx);
                         app.refresh_devices(window, cx);
                     }
                     Err(e) => app.error(window, cx, format!("Installing scrcpy failed: {e}")),
                 }
+            },
+        );
+    }
+
+    pub fn check_tools_update(&mut self, auto_install: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy("tools-check") {
+            return;
+        }
+        self.run_busy(
+            "tools-check",
+            window,
+            cx,
+            droidiord_core::binaries::check_update(),
+            move |app, result, window, cx| match result {
+                Ok(update) => {
+                    let should_auto = auto_install
+                        && app.auto_update_scrcpy
+                        && update.update_available
+                        && update.downloadable
+                        && droidiord_core::scrcpy::custom_bin_dir().is_none();
+                    let latest = update.latest.clone();
+                    app.tools_update = Some(update);
+                    if should_auto {
+                        app.info(window, cx, format!("Auto-updating managed scrcpy to v{latest}…"));
+                        app.install_tools(window, cx);
+                    }
+                }
+                Err(e) => app.note(&format!("scrcpy update check: {e}")),
             },
         );
     }
@@ -1503,6 +1873,139 @@ impl DroidApp {
         );
     }
 
+    pub fn start_logcat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.selected.clone() else {
+            self.warn(window, cx, "Connect and select a device first.");
+            return;
+        };
+        self.stop_logcat();
+        if self.logcat_serial.as_deref() != Some(serial.as_str()) {
+            self.logcat.clear();
+        }
+        self.logcat_paused = false;
+        self.logcat_serial = Some(serial.clone());
+        self.logcat_handle = Some(droidiord_core::logcat::spawn_stream(&self.core, serial));
+        self.log_open = true;
+        self.log_tab = LogDockTab::Logcat;
+        cx.notify();
+    }
+
+    pub fn stop_logcat(&mut self) {
+        if let Some(handle) = self.logcat_handle.take() {
+            handle.stop();
+        }
+    }
+
+    pub fn clear_device_logcat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.selected.clone() else { return };
+        self.run(
+            window,
+            cx,
+            async move { droidiord_core::logcat::clear_device(&serial).await },
+            |app, res, window, cx| match res {
+                Ok(()) => {
+                    app.logcat.clear();
+                    app.info(window, cx, "Device logcat buffer cleared.");
+                }
+                Err(e) => app.error(window, cx, format!("Could not clear logcat: {e}")),
+            },
+        );
+    }
+
+    /// Captures up to 7 downward-scrolled screens and stitches them with static bars removed.
+    pub fn take_scroll_screenshot(&mut self, serial: String, window: &mut Window, cx: &mut Context<Self>) {
+        use droidiord_core::scroll_shot::{self, RgbaFrame};
+        if self.is_busy("scroll-shot") {
+            return;
+        }
+        self.info(window, cx, "Capturing scrolling screenshot (up to 7 screens)…");
+        let core = self.core.clone();
+        self.run_busy(
+            "scroll-shot",
+            window,
+            cx,
+            async move {
+                let mut frames: Vec<RgbaFrame> = Vec::with_capacity(7);
+                for step in 0..7usize {
+                    let png = droidiord_core::device::capture_png(&serial).await?;
+                    let decoded = core
+                        .spawn_blocking(move || {
+                            image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                                .map(|img| {
+                                    let rgba = img.to_rgba8();
+                                    let (w, h) = rgba.dimensions();
+                                    RgbaFrame { width: w, height: h, rgba: rgba.into_raw() }
+                                })
+                                .map_err(|e| droidiord_core::Error::other(format!("decode PNG: {e}")))
+                        })
+                        .await
+                        .map_err(|e| droidiord_core::Error::other(e.to_string()))??;
+                    if let Some(prev) = frames.last()
+                        && scroll_shot::frames_nearly_equal(prev, &decoded)
+                    {
+                        break;
+                    }
+                    let (w, h) = (decoded.width, decoded.height);
+                    frames.push(decoded);
+                    if step < 6 {
+                        let _ = droidiord_core::device::send_swipe(
+                            &serial,
+                            w / 2,
+                            (h * 72) / 100,
+                            w / 2,
+                            (h * 28) / 100,
+                            420,
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(550)).await;
+                    }
+                }
+                let safe_serial = droidiord_core::files::sanitize_local_filename(&serial);
+                let name = format!("scroll_{safe_serial}_{}.png", chrono::Local::now().format("%Y%m%d_%H%M%S"));
+                let path = droidiord_core::files::free_path(&droidiord_core::paths::pictures_dir(), &name);
+                let out_path = path.clone();
+                let stitched = core
+                    .spawn_blocking(move || {
+                        let res = scroll_shot::stitch_vertical_rgba(&frames)?;
+                        let img = image::RgbaImage::from_raw(res.width, res.height, res.rgba)
+                            .ok_or_else(|| droidiord_core::Error::other("invalid stitched image buffer"))?;
+                        img.save(&out_path).map_err(|e| droidiord_core::Error::other(format!("save PNG: {e}")))?;
+                        Ok::<_, droidiord_core::Error>((res.frames_used, res.width, res.height, res.stop_reason))
+                    })
+                    .await
+                    .map_err(|e| droidiord_core::Error::other(e.to_string()))??;
+                Ok::<_, droidiord_core::Error>((path, stitched.0, stitched.1, stitched.2, stitched.3))
+            },
+            |app, result, window, cx| match result {
+                Ok((path, count, w, h, reason)) => app.success(
+                    window,
+                    cx,
+                    format!("Saved scrolling screenshot ({count} frames, {w}×{h}, {reason}): {}", path.display()),
+                ),
+                Err(e) => app.error(window, cx, format!("Scrolling screenshot failed: {e}")),
+            },
+        );
+    }
+
+    /// Exits Ghost click-through mode on every open standalone phone window.
+    pub fn exit_all_ghost_modes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut exited = 0usize;
+        for w in &self.app_windows {
+            if let Ok(changed) = w.handle.update(cx, |view, _, cx| view.set_ghost(false, cx))
+                && changed
+            {
+                exited += 1;
+            }
+        }
+        if exited > 0 {
+            self.info(
+                window,
+                cx,
+                format!("Exited Ghost click-through mode on {exited} window{}.", if exited == 1 { "" } else { "s" }),
+            );
+        }
+    }
+
     pub fn send_key(&mut self, serial: String, keycode: u32, window: &mut Window, cx: &mut Context<Self>) {
         use droidiord_core::device::keycode as k;
         let target = serial.clone();
@@ -1762,6 +2265,22 @@ impl DroidApp {
                 None => self.warn(window, cx, "Connect and select a device first."),
             },
             Hotkey::Screenshot => self.on_screenshot(&TakeScreenshot, window, cx),
+            Hotkey::ExitGhost => self.exit_all_ghost_modes(window, cx),
+            Hotkey::NextDevice => {
+                let online: Vec<String> =
+                    self.devices.iter().filter(|d| d.is_online()).map(|d| d.serial.clone()).collect();
+                if !online.is_empty() {
+                    let idx = self
+                        .selected
+                        .as_deref()
+                        .and_then(|s| online.iter().position(|id| id == s))
+                        .map(|i| (i + 1) % online.len())
+                        .unwrap_or(0);
+                    let next = online[idx].clone();
+                    self.select_device(Some(next.clone()), window, cx);
+                    self.info(window, cx, format!("Active device: {}", self.device_label(&next)));
+                }
+            }
         }
     }
 
@@ -1814,6 +2333,10 @@ impl DroidApp {
 
     pub fn on_tab_wall(&mut self, _: &TabWall, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_tab(Tab::Wall, window, cx);
+    }
+
+    pub fn on_tab_audio(&mut self, _: &TabAudio, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(Tab::Audio, window, cx);
     }
 
     pub fn on_tab_settings(&mut self, _: &TabSettings, window: &mut Window, cx: &mut Context<Self>) {

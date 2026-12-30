@@ -43,18 +43,24 @@ const SCRCPY_SHORTCUTS: [(&str, &str); 16] = [
 ];
 
 /// DroiDiorD's own shortcuts.
-const APP_SHORTCUTS: [(&str, &str); 14] = [
+const APP_SHORTCUTS: [(&str, &str); 20] = [
     ("Ctrl+Shift+M", "Start mirroring the selected device"),
     ("Ctrl+Shift+X", "Stop mirroring the selected device"),
     ("Ctrl+Shift+S", "Screenshot of the selected device"),
     ("Ctrl+K / Ctrl+Shift+P", "Command palette"),
     ("Ctrl+B", "Toggle device sidebar"),
-    ("Ctrl+1–6", "Switch tabs"),
+    ("Ctrl+1–7", "Switch tabs"),
     ("Ctrl+Shift+D", "Toggle desktop mode"),
     ("Alt+`", "Next desktop window"),
     ("Alt+Shift+←/→", "Snap front desktop window left / right"),
     ("Alt+Shift+↑", "Maximize front desktop window"),
     ("Alt+Shift+↓", "Restore or minimize front desktop window"),
+    ("Alt+C", "Copy screen text with OCR in phone window"),
+    ("Alt+R", "Reset OCR scroll-merge buffer in phone window"),
+    ("Alt+K", "Cycle gaming keymap overlay in phone window"),
+    ("Ctrl+Alt+Shift+G", "Exit Ghost click-through mode (global)"),
+    ("Ctrl+Alt+Shift+N", "Switch to next connected Android device (global)"),
+    ("Ctrl+Wheel", "Pinch to zoom in phone window"),
     ("Ctrl+`", "Open or hide the log dock"),
     ("Ctrl+,", "Settings"),
     ("Esc", "Close active overlay, menu, or dialog"),
@@ -183,7 +189,40 @@ impl DroidApp {
         droidiord_core::scrcpy::set_custom_bin_dir(value.clone());
         let _ = self.store.set_setting("bin_dir", &value);
         self.refresh_tools(window, cx);
+        self.check_tools_update(false, window, cx);
         self.refresh_devices(window, cx);
+    }
+
+    fn browse_bin_path(&mut self, pick_file: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: pick_file,
+            directories: !pick_file,
+            multiple: false,
+            prompt: Some(if pick_file {
+                "Select scrcpy executable (scrcpy.exe)".into()
+            } else {
+                "Select folder containing scrcpy and adb".into()
+            }),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let text = path.display().to_string();
+            let _ = this.update_in(cx, |app, window, cx| {
+                let input = app.inputs.bin_dir.clone();
+                app.set_input(&input, &text, window, cx);
+                app.apply_bin_dir(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reset_bin_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.inputs.bin_dir.clone();
+        self.set_input(&input, "", window, cx);
+        self.apply_bin_dir(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn run_doctor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -317,38 +356,219 @@ impl DroidApp {
                     .child(row(
                         &p,
                         name.to_string(),
-                        chip(theme::emerald(), i.version.clone().unwrap_or_else(|| "found".into())),
+                        h_flex()
+                            .gap_1p5()
+                            .when_some(i.source, |el, src| {
+                                let color = if src == droidiord_core::scrcpy::BinarySource::Custom {
+                                    theme::sky()
+                                } else {
+                                    p.text_dim
+                                };
+                                el.child(chip(color, src.label()))
+                            })
+                            .child(chip(theme::emerald(), i.version.clone().unwrap_or_else(|| "found".into()))),
                     ))
                     .children(i.path.clone().map(|path| hint(&p, path)))
                     .into_any_element(),
                 Some(_) => row(&p, name.to_string(), chip(theme::rose(), "missing")).into_any_element(),
             }
         };
+        let custom_active = droidiord_core::scrcpy::custom_bin_dir().is_some();
+        let update_badge: Option<AnyElement> = self.tools_update.as_ref().map(|u| {
+            if u.update_available {
+                let cur = u.current.as_deref().unwrap_or("missing");
+                chip(theme::sky(), format!("Update available: {cur} → {}", u.latest)).into_any_element()
+            } else {
+                chip(theme::emerald(), format!("Up to date ({})", u.latest)).into_any_element()
+            }
+        });
         card(&p)
-            .child(section_heading(&p, IconName::Wrench, "scrcpy and adb"))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(section_heading(&p, IconName::Wrench, "scrcpy, adb & SAR"))
+                    .children(update_badge),
+            )
             .child(tool("scrcpy", &self.scrcpy_info))
             .child(tool("adb", &self.adb_info))
             .when_some(self.download.clone(), |el, (stage, percent)| {
-                el.child(v_flex().gap_1().child(hint(&p, format!("{stage} {percent}%"))).child(Progress::new("tools-dl").value(f32::from(percent))))
+                el.child(
+                    v_flex()
+                        .gap_1()
+                        .child(hint(&p, format!("{stage} {percent}%")))
+                        .child(Progress::new("tools-dl").value(f32::from(percent))),
+                )
             })
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Button::new("tools-install").small().primary().label("Install / update scrcpy + adb").loading(self.is_busy("tools")).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.install_tools(window, cx))))
-                    .child(Button::new("tools-check").small().ghost().label("Check again").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.refresh_tools(window, cx)))),
+                    .flex_wrap()
+                    .child(
+                        Button::new("tools-install")
+                            .small()
+                            .primary()
+                            .icon(IconName::Download)
+                            .label("Install / update scrcpy + adb")
+                            .loading(self.is_busy("tools"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.install_tools(window, cx))),
+                    )
+                    .child(
+                        Button::new("tools-check-upd")
+                            .small()
+                            .outline()
+                            .icon(IconName::RefreshCw)
+                            .label("Check for updates")
+                            .loading(self.is_busy("tools-check"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.refresh_tools(window, cx);
+                                this.check_tools_update(false, window, cx);
+                                #[cfg(windows)]
+                                this.check_sar_update(window, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("tools-auto-upd")
+                            .label("Auto-update managed scrcpy on start")
+                            .checked(self.auto_update_scrcpy)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                this.auto_update_scrcpy = *on;
+                                let _ = this.store.set_setting("tools.auto_update_scrcpy", on);
+                                cx.notify();
+                            })),
+                    ),
             )
+            .when(custom_active, |el| {
+                el.child(hint(
+                    &p,
+                    "A custom path is active and overrides the managed install until cleared with Reset.",
+                ))
+            })
             .child(hint(
                 &p,
                 format!(
-                    "Downloads the official static build from GitHub (checked against its SHA256SUMS) into {}'s data folder.",
+                    "Downloads the official static build from GitHub (checked against SHA256SUMS.txt) into {}'s data folder.",
                     brand::NAME
                 ),
             ))
-            .child(v_flex().gap_1().child(hint(&p, "Use another folder instead (empty = the managed install, then PATH):")).child(
-                h_flex().gap_2().child(div().flex_1().child(Input::new(&self.inputs.bin_dir).small())).child(Button::new("bin-dir-save").small().label("Apply").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.apply_bin_dir(window, cx);
-                }))),
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(hint(&p, "Custom folder or direct path to scrcpy.exe (empty = managed install, then PATH):"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(div().flex_1().min_w(px(220.0)).child(Input::new(&self.inputs.bin_dir).small()))
+                            .child(
+                                Button::new("bin-pick-exe")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::File)
+                                    .label("Browse scrcpy…")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.browse_bin_path(true, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("bin-pick-dir")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::FolderOpen)
+                                    .label("Browse folder…")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.browse_bin_path(false, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("bin-dir-save").small().primary().label("Apply").on_click(cx.listener(
+                                    |this, _: &ClickEvent, window, cx| {
+                                        this.apply_bin_dir(window, cx);
+                                    },
+                                )),
+                            )
+                            .when(custom_active, |el| {
+                                el.child(Button::new("bin-dir-reset").small().ghost().label("Reset").on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.reset_bin_dir(window, cx);
+                                    }),
+                                ))
+                            }),
+                    ),
+            )
+            .child(self.render_tools_sar_section(cx))
+    }
+
+    fn render_tools_sar_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        let badge = match (self.sar_available, self.sar_version.as_deref(), self.sar_update.as_ref()) {
+            (Some(true), Some(v), Some(u)) if u.update_available => {
+                chip(theme::amber(), format!("v{v} → v{}", u.latest_version))
+            }
+            (Some(true), Some(v), _) => chip(theme::emerald(), format!("v{v} ready")),
+            (Some(true), None, _) => chip(theme::emerald(), "installed"),
+            (Some(false), _, Some(u)) => chip(theme::amber(), format!("not installed (latest v{})", u.latest_version)),
+            (Some(false), _, None) => chip(theme::amber(), "not installed"),
+            (None, _, _) => chip(p.text_dim, "checking…"),
+        };
+        let needs_install = self.sar_available == Some(false);
+        let has_update = self.sar_update.as_ref().is_some_and(|u| u.update_available);
+        let action_label = match self.sar_update.as_ref() {
+            Some(u) if needs_install => format!("Install SAR v{}", u.latest_version),
+            Some(u) if u.update_available => format!("Update SAR v{}", u.latest_version),
+            Some(u) => format!("Reinstall SAR v{}", u.latest_version),
+            None if needs_install => "Install SAR driver".to_string(),
+            None => "Install / update SAR".to_string(),
+        };
+        v_flex()
+            .gap_1p5()
+            .pt_2()
+            .border_t_1()
+            .border_color(p.border)
+            .child(row(&p, "Synchronous Audio Router (virtual mic)", badge))
+            .when_some(self.sar_download.clone(), |el, (stage, percent)| {
+                el.child(
+                    v_flex()
+                        .gap_1()
+                        .child(hint(&p, format!("SAR: {stage} {percent}%")))
+                        .child(Progress::new("settings-sar-dl").value(f32::from(percent))),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("settings-sar-install")
+                            .small()
+                            .icon(IconName::Download)
+                            .label(action_label)
+                            .loading(self.is_busy("sar-install"))
+                            .when(needs_install || has_update, |b| b.primary())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                #[cfg(windows)]
+                                this.install_or_update_sar(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-sar-check")
+                            .small()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .label("Check")
+                            .loading(self.is_busy("sar-check"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                #[cfg(windows)]
+                                this.check_sar_update(window, cx);
+                            })),
+                    ),
+            )
+            .child(hint(
+                &p,
+                "Official WHCP-signed Windows 10 2004+ / 11 driver (SHA-256 verified, Secure Boot compatible).",
             ))
+            .into_any_element()
     }
 
     fn render_updates(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -583,13 +803,79 @@ impl DroidApp {
                     .items_center()
                     .child(section_heading(&p, IconName::Terminal, "Diagnostics console"))
                     .child(
-                        Button::new("doctor-run")
-                            .xsmall()
-                            .icon(IconName::Stethoscope)
-                            .label("Run Doctor")
-                            .loading(self.is_busy("doctor"))
-                            .tooltip("Check scrcpy, Platform Tools, adb port 5037, data folder, and connected devices")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run_doctor(window, cx))),
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("mcp-copy-config")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Bot)
+                                    .label("Copy MCP config")
+                                    .tooltip("Copy ready-to-paste mcpServers JSON for AI coding assistants (--mcp --readonly)")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        let exe = std::env::current_exe()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|_| brand::SLUG.to_string());
+                                        let cfg = serde_json::json!({
+                                            "mcpServers": {
+                                                brand::SLUG: {
+                                                    "command": exe,
+                                                    "args": ["--mcp", "--readonly"]
+                                                }
+                                            }
+                                        });
+                                        let json = serde_json::to_string_pretty(&cfg).unwrap_or_default();
+                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(json));
+                                        this.success(
+                                            window,
+                                            cx,
+                                            "Copied read-only MCP config. Remove \"--readonly\" to allow device control.",
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("doctor-copy")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::ClipboardCopy)
+                                    .label("Copy redacted report")
+                                    .tooltip("Copy OS, build, and Doctor report with paths, IPs, and serials scrubbed")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        let mut raw = format!(
+                                            "{} {}\nOS: {} ({})\n",
+                                            brand::NAME,
+                                            crate::build_info::describe(&this.build),
+                                            std::env::consts::OS,
+                                            std::env::consts::ARCH
+                                        );
+                                        if let Some(checks) = &this.doctor_checks {
+                                            raw.push('\n');
+                                            raw.push_str(&droidiord_core::system::format_doctor_report(checks));
+                                        }
+                                        let serials: Vec<String> =
+                                            this.devices.iter().map(|d| d.serial.clone()).collect();
+                                        let clean = droidiord_core::system::redact_diagnostics(&raw, &serials);
+                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(clean));
+                                        this.success(
+                                            window,
+                                            cx,
+                                            "Copied privacy-redacted diagnostics report to clipboard.",
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("doctor-run")
+                                    .xsmall()
+                                    .icon(IconName::Stethoscope)
+                                    .label("Run Doctor")
+                                    .loading(self.is_busy("doctor"))
+                                    .tooltip(
+                                        "Check scrcpy, Platform Tools, adb port 5037, data folder, and connected devices",
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _: &ClickEvent, window, cx| this.run_doctor(window, cx)),
+                                    ),
+                            ),
                     ),
             )
             .children(doctor_view)

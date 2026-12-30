@@ -5,6 +5,7 @@
 //! it returns (one window, one retry).
 
 use crate::adb::Device;
+use crate::dex::DexLaunch;
 use crate::scrcpy::ScrcpyConfig;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -22,10 +23,19 @@ struct Pending {
     saw_absent: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PendingDex {
+    launches: Vec<DexLaunch>,
+    since: Instant,
+    saw_absent: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReconnectAction {
     /// The device is back: start this config again.
     Restart { serial: String, config: Box<ScrcpyConfig> },
+    /// The device is back: relaunch its previously open `scrcpy.exe` DeX windows.
+    RestartDex { serial: String, launches: Vec<DexLaunch> },
     /// The window passed without the device coming back.
     GaveUp { serial: String },
 }
@@ -33,6 +43,7 @@ pub enum ReconnectAction {
 #[derive(Debug, Default)]
 pub struct ReconnectSchedule {
     pending: HashMap<String, Pending>,
+    dex_pending: HashMap<String, PendingDex>,
 }
 
 impl ReconnectSchedule {
@@ -41,16 +52,28 @@ impl ReconnectSchedule {
         self.pending.insert(serial.to_string(), Pending { config, since: now, saw_absent: false });
     }
 
+    /// Wait for `serial` to come back, then relaunch its `scrcpy.exe` DeX windows.
+    pub fn schedule_dex(&mut self, serial: &str, launches: Vec<DexLaunch>, now: Instant) {
+        if launches.is_empty() {
+            return;
+        }
+        self.dex_pending.insert(serial.to_string(), PendingDex { launches, since: now, saw_absent: false });
+    }
+
     pub fn cancel(&mut self, serial: &str) {
         self.pending.remove(serial);
     }
 
+    pub fn cancel_dex(&mut self, serial: &str) {
+        self.dex_pending.remove(serial);
+    }
+
     pub fn is_pending(&self, serial: &str) -> bool {
-        self.pending.contains_key(serial)
+        self.pending.contains_key(serial) || self.dex_pending.contains_key(serial)
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.dex_pending.is_empty()
     }
 
     /// Feed the current device list; returns what to do now.
@@ -79,6 +102,30 @@ impl ReconnectSchedule {
         for serial in done {
             self.pending.remove(&serial);
         }
+
+        let mut dex_done = Vec::new();
+        for (serial, pending) in &mut self.dex_pending {
+            if now.duration_since(pending.since) > WINDOW {
+                dex_done.push(serial.clone());
+                continue;
+            }
+            let Some(device) = devices.iter().find(|d| &d.serial == serial) else {
+                pending.saw_absent = true;
+                continue;
+            };
+            if !device.is_online() {
+                continue;
+            }
+            if !pending.saw_absent && now.duration_since(pending.since) < DEBOUNCE {
+                continue;
+            }
+            dex_done.push(serial.clone());
+            actions.push(ReconnectAction::RestartDex { serial: serial.clone(), launches: pending.launches.clone() });
+        }
+        for serial in dex_done {
+            self.dex_pending.remove(&serial);
+        }
+
         actions.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         actions
     }
@@ -119,6 +166,19 @@ mod tests {
         schedule.schedule("A", ScrcpyConfig::default(), t0);
         assert!(schedule.on_devices(&[device("A", "offline")], t0 + Duration::from_secs(5)).is_empty());
         assert!(schedule.is_pending("A"));
+    }
+
+    #[test]
+    fn dropped_dex_windows_relaunch_when_device_returns() {
+        let t0 = Instant::now();
+        let mut schedule = ReconnectSchedule::default();
+        let launch = DexLaunch { serial: "A".into(), package: "com.example.app".into(), ..DexLaunch::default() };
+        schedule.schedule_dex("A", vec![launch.clone()], t0);
+        assert!(schedule.has_pending());
+        assert!(schedule.on_devices(&[], t0 + Duration::from_secs(1)).is_empty());
+        let actions = schedule.on_devices(&[device("A", "device")], t0 + Duration::from_secs(2));
+        assert_eq!(actions, vec![ReconnectAction::RestartDex { serial: "A".into(), launches: vec![launch] }]);
+        assert!(!schedule.has_pending());
     }
 
     #[test]

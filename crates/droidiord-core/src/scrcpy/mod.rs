@@ -193,6 +193,11 @@ pub struct AppOptions {
     pub flex_display: bool,
     pub no_vd_system_decorations: bool,
     pub no_vd_destroy_content: bool,
+    /// scrcpy 5.1+: custom virtual display name (`--vd-name=<name>`).
+    pub vd_name: Option<String>,
+    /// scrcpy 5.2+: mark virtual display eligible for Android 17+ desktop mode
+    /// (incompatible with `--no-vd-system-decorations`).
+    pub vd_desktop_mode: bool,
     pub display_ime_policy: Option<String>, // local | fallback | hide
 }
 
@@ -524,6 +529,12 @@ impl ScrcpyConfig {
         if app.no_vd_destroy_content {
             a.push("--no-vd-destroy-content".into());
         }
+        if let Some(x) = set(&app.vd_name) {
+            a.push(format!("--vd-name={x}"));
+        }
+        if app.vd_desktop_mode && !app.no_vd_system_decorations {
+            a.push("--vd-desktop-mode".into());
+        }
         if let Some(x) = set(&app.display_ime_policy) {
             a.push(format!("--display-ime-policy={x}"));
         }
@@ -653,10 +664,33 @@ pub fn tokenize(input: &str) -> Vec<String> {
     out
 }
 
-/// Folder set in Settings → Binaries; wins over every other tier.
+/// Where a resolved `scrcpy` or `adb` executable came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BinarySource {
+    Custom,
+    Managed,
+    Bundled,
+    Cwd,
+    Path,
+}
+
+impl BinarySource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "Custom path",
+            Self::Managed => "Managed install",
+            Self::Bundled => "Bundled",
+            Self::Cwd => "Working folder",
+            Self::Path => "System PATH",
+        }
+    }
+}
+
+/// Folder or executable path set in Settings → scrcpy and adb; wins over every other tier.
 static CUSTOM_BIN_DIR: RwLock<Option<String>> = RwLock::new(None);
 
-/// Set (or clear, with `None` / empty) the user's custom scrcpy + adb folder.
+/// Set (or clear, with `None` / empty) the user's custom scrcpy + adb folder or executable path.
 pub fn set_custom_bin_dir(dir: Option<String>) {
     if let Ok(mut slot) = CUSTOM_BIN_DIR.write() {
         *slot = dir.filter(|d| !d.trim().is_empty());
@@ -667,29 +701,48 @@ pub fn custom_bin_dir() -> Option<String> {
     CUSTOM_BIN_DIR.read().ok().and_then(|slot| slot.clone())
 }
 
-/// 5-tier binary resolution:
-///   1. `custom_dir`, else the folder from Settings, else `DROIDIORD_BIN_DIR`
+fn names_match(path: &std::path::Path, exe: &str) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    if cfg!(windows) { name.eq_ignore_ascii_case(exe) } else { name == exe }
+}
+
+/// 5-tier binary resolution with source tag:
+///   1. `custom_dir`, else the path from Settings, else `DROIDIORD_BIN_DIR`
+///      (accepts either a folder OR a direct executable path such as `.../scrcpy.exe`,
+///      resolving sibling binaries from its parent directory)
 ///   2. the managed install in the data directory (what the in-app installer writes)
 ///   3. `scrcpy-bin/` next to our own executable
 ///   4. `scrcpy-bin/` in the current working directory
 ///   5. system `PATH`
-pub fn resolve_binary(name: &str, custom_dir: Option<&str>) -> Option<PathBuf> {
+pub fn resolve_binary_with_source(name: &str, custom_dir: Option<&str>) -> Option<(PathBuf, BinarySource)> {
     let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
 
     let settings_dir = custom_bin_dir();
     let env_dir = brand::env_var("BIN_DIR");
-    for dir in
+    for entry in
         [custom_dir.filter(|d| !d.trim().is_empty()), settings_dir.as_deref(), env_dir.as_deref()].into_iter().flatten()
     {
-        let p = PathBuf::from(dir).join(&exe);
-        if p.is_file() {
-            return Some(p);
+        let raw = PathBuf::from(entry.trim());
+        if raw.is_file() {
+            if names_match(&raw, &exe) {
+                return Some((raw, BinarySource::Custom));
+            }
+            if let Some(sibling) = raw.parent().map(|d| d.join(&exe))
+                && sibling.is_file()
+            {
+                return Some((sibling, BinarySource::Custom));
+            }
+        } else {
+            let p = raw.join(&exe);
+            if p.is_file() {
+                return Some((p, BinarySource::Custom));
+            }
         }
     }
 
     let managed = crate::paths::managed_bin_dir().join(&exe);
     if managed.is_file() {
-        return Some(managed);
+        return Some((managed, BinarySource::Managed));
     }
 
     if let Ok(self_exe) = std::env::current_exe()
@@ -697,18 +750,23 @@ pub fn resolve_binary(name: &str, custom_dir: Option<&str>) -> Option<PathBuf> {
     {
         let p = parent.join("scrcpy-bin").join(&exe);
         if p.is_file() {
-            return Some(p);
+            return Some((p, BinarySource::Bundled));
         }
     }
 
     if let Ok(cwd) = std::env::current_dir() {
         let p = cwd.join("scrcpy-bin").join(&exe);
         if p.is_file() {
-            return Some(p);
+            return Some((p, BinarySource::Cwd));
         }
     }
 
-    which(&exe)
+    which(&exe).map(|p| (p, BinarySource::Path))
+}
+
+/// 5-tier binary resolution returning only the executable path.
+pub fn resolve_binary(name: &str, custom_dir: Option<&str>) -> Option<PathBuf> {
+    resolve_binary_with_source(name, custom_dir).map(|(p, _)| p)
 }
 
 fn which(exe: &str) -> Option<PathBuf> {
@@ -780,5 +838,31 @@ mod tests {
         let json = r#"{"video":{"enabled":true,"maxSize":1080},"audio":{"enabled":false}}"#;
         let cfg: ScrcpyConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.to_args(), vec!["--max-size=1080", "--no-audio"]);
+    }
+
+    #[test]
+    fn resolves_custom_folder_and_direct_executable_with_sibling() {
+        let dir = std::env::temp_dir().join(format!("{}-bin-resolve-{}", brand::SLUG, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scrcpy_name = if cfg!(windows) { "scrcpy.exe" } else { "scrcpy" };
+        let adb_name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        let scrcpy_path = dir.join(scrcpy_name);
+        let adb_path = dir.join(adb_name);
+        std::fs::write(&scrcpy_path, b"bin").unwrap();
+        std::fs::write(&adb_path, b"bin").unwrap();
+
+        let dir_str = dir.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_binary_with_source("scrcpy", Some(&dir_str)),
+            Some((scrcpy_path.clone(), BinarySource::Custom))
+        );
+        assert_eq!(resolve_binary_with_source("adb", Some(&dir_str)), Some((adb_path.clone(), BinarySource::Custom)));
+
+        let exe_str = scrcpy_path.to_string_lossy().to_string();
+        assert_eq!(resolve_binary_with_source("scrcpy", Some(&exe_str)), Some((scrcpy_path, BinarySource::Custom)));
+        assert_eq!(resolve_binary_with_source("adb", Some(&exe_str)), Some((adb_path, BinarySource::Custom)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

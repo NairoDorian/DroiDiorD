@@ -31,6 +31,8 @@ pub struct ToolsUpdate {
     pub asset_name: Option<String>,
     /// `false` when GitHub has no build for this OS and architecture.
     pub downloadable: bool,
+    #[serde(default)]
+    pub release_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +90,18 @@ pub async fn local_version() -> Option<String> {
     String::from_utf8_lossy(&out.stdout).lines().next().and_then(|l| l.split_whitespace().nth(1)).map(|v| v.to_string())
 }
 
+/// Semver-aware check whether `latest` is strictly newer than `current`.
+pub fn is_newer_version(current: Option<&str>, latest: &str) -> bool {
+    let Some(cur) = current.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let latest_trimmed = latest.trim();
+    match (crate::system::parse_version(cur), crate::system::parse_version(latest_trimmed)) {
+        (Some(c), Some(l)) => l > c,
+        _ => cur != latest_trimmed,
+    }
+}
+
 /// Compare the installed scrcpy with the latest GitHub release.
 pub async fn check_update() -> Result<ToolsUpdate> {
     let release = fetch_latest().await?;
@@ -95,9 +109,10 @@ pub async fn check_update() -> Result<ToolsUpdate> {
     let current = local_version().await;
     let asset = pick_asset(&release.assets);
     Ok(ToolsUpdate {
-        update_available: current.as_deref() != Some(latest.as_str()),
+        update_available: is_newer_version(current.as_deref(), &latest),
         downloadable: asset.is_some(),
         asset_name: asset.map(|a| a.name.clone()),
+        release_url: format!("https://github.com/Genymobile/scrcpy/releases/tag/{}", release.tag_name),
         current,
         latest,
     })
@@ -355,5 +370,15 @@ mod tests {
     #[test]
     fn hashes_bytes() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn compares_tool_versions_semantically() {
+        assert!(is_newer_version(None, "5.2"));
+        assert!(is_newer_version(Some("5.0.1"), "5.2"));
+        assert!(!is_newer_version(Some("5.2"), "5.2.0"));
+        assert!(!is_newer_version(Some("5.3"), "5.2"));
+        assert!(is_newer_version(Some("0.13.2"), "0.14.0"));
+        assert!(!is_newer_version(Some("0.14.0.433"), "0.14.0"));
     }
 }

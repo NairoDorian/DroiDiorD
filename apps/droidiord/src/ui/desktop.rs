@@ -238,9 +238,16 @@ impl DroidApp {
         };
         let _ = self.store.record_app_launch(&serial, &package, ff.id, ff.width, ff.height, ff.dpi);
         let core = self.core.clone();
+        let rec_params = params.clone();
+        let rec_serial = serial.clone();
         self.run(window, cx, async move { dex::launch_app(&core, params).await }, move |app, result, window, cx| {
             match result {
-                Ok(_) => app.info(window, cx, format!("Opened {label} in a window ({}×{})", ff.width, ff.height)),
+                Ok(_) => {
+                    let list = app.dex_launches.entry(rec_serial).or_default();
+                    list.retain(|p| p.package != rec_params.package);
+                    list.push(rec_params);
+                    app.info(window, cx, format!("Opened {label} in a window ({}×{})", ff.width, ff.height));
+                }
                 Err(e) => app.error(window, cx, format!("Failed to open {label}: {e}")),
             }
         });
@@ -370,12 +377,22 @@ impl DroidApp {
         }
         let target = serial.to_string();
         let key = serial.to_string();
+        let user_id = self.selected_user.get(serial).copied();
         self.run(
             window,
             cx,
-            async move { droidiord_core::apps::list_installed(&target, include_system).await },
-            move |app, result, window, cx| {
+            async move {
+                let (users_res, apps_res) = tokio::join!(
+                    droidiord_core::apps::list_users(&target),
+                    droidiord_core::apps::list_installed_for_user(&target, user_id, include_system),
+                );
+                (users_res.unwrap_or_default(), apps_res)
+            },
+            move |app, (users, result), window, cx| {
                 app.apps_loading.remove(&key);
+                if !users.is_empty() {
+                    app.device_users.insert(key.clone(), users);
+                }
                 match result {
                     Ok(apps) => {
                         app.device_apps.insert(key, apps);
@@ -2065,6 +2082,11 @@ impl DroidApp {
                             .icon(IconName::WindowClose)
                             .tooltip("Close")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Some(win) = this.dex_windows.iter().find(|w| w.id == close_id).cloned()
+                                    && let Some(list) = this.dex_launches.get_mut(&win.serial)
+                                {
+                                    list.retain(|p| p.package != win.package);
+                                }
                                 dex::stop(&this.core, &close_id);
                                 cx.notify();
                             })),
@@ -2201,6 +2223,10 @@ impl DroidApp {
                                 el.child(Button::new("w-close-all").xsmall().ghost().label("Close all").on_click(
                                     cx.listener(|this, _: &ClickEvent, window, cx| {
                                         let serial = this.selected.clone();
+                                        if let Some(s) = &serial {
+                                            this.dex_launches.remove(s);
+                                            this.reconnect.cancel_dex(s);
+                                        }
                                         dex::stop_all(&this.core, serial.as_deref());
                                         let handles: Vec<_> = this
                                             .app_windows

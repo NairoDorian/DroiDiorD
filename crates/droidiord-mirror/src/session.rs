@@ -21,6 +21,8 @@ const MAX_DECODER_RESETS: u32 = 3;
 /// restart (some encoders stall on a new or resized display; Android-Dex #103).
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_STALL_RESETS: u32 = 3;
+/// Drop the Media Foundation decoder after a window/pane stays hidden this long (control socket stays open).
+const PARK_AFTER: Duration = Duration::from_secs(3);
 
 /// Where one session's server jar lives on the device. The server's cleanup
 /// process deletes its own jar as soon as it starts (`CleanUp.unlinkSelf`), so
@@ -43,6 +45,8 @@ pub struct MirrorOptions {
     pub start_app: Option<String>,
     /// Keep the device awake while mirroring.
     pub stay_awake: bool,
+    /// Forward 48 kHz stereo raw PCM audio via WASAPI (only one session per device can capture).
+    pub audio: bool,
 }
 
 impl MirrorOptions {
@@ -52,11 +56,14 @@ impl MirrorOptions {
             format!("scid={scid:08x}"),
             "log_level=info".into(),
             "tunnel_forward=true".into(),
-            "audio=false".into(),
+            if self.audio { "audio=true".into() } else { "audio=false".into() },
             "video_codec=h264".into(),
             // Media Foundation needs even sizes; 8 matches scrcpy's default.
             "min_size_alignment=8".into(),
         ];
+        if self.audio {
+            args.push("audio_codec=raw".into());
+        }
         if self.max_size > 0 {
             args.push(format!("max_size={}", self.max_size));
         }
@@ -106,6 +113,8 @@ pub struct MirrorHandle {
     session_frames: Arc<AtomicU64>,
     /// Nobody shows the picture: frames are decoded but not converted or published.
     hidden: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    audio_enabled: bool,
     stopping: Arc<AtomicBool>,
     sockets: Vec<TcpStream>,
     server: Arc<Mutex<Option<Child>>>,
@@ -116,6 +125,18 @@ pub struct MirrorHandle {
 impl MirrorHandle {
     pub fn send(&self, msg: ControlMsg) {
         let _ = self.control.send(msg);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Release);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Acquire)
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.audio_enabled
     }
 
     /// The newest decoded frame, if one arrived since the last call.
@@ -302,14 +323,21 @@ pub fn start_cancellable(
     let server = Arc::new(Mutex::new(Some(child)));
     let mut child_guard = ChildGuard { server: server.clone(), armed: true };
 
+    let want_audio = options.audio;
     let connected = connect(port, &server, &cancel).and_then(|video| {
+        // scrcpy tunnel_forward server accepts sockets in order: video -> (audio) -> control.
+        let audio = if want_audio {
+            Some(TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("audio socket: {e}"))?)
+        } else {
+            None
+        };
         let control = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("control socket: {e}"))?;
         // Input must not wait for Nagle's algorithm (upstream sets it on control only).
         let _ = control.set_nodelay(true);
-        Ok((video, control))
+        Ok((video, audio, control))
     });
     remove_forward(&serial);
-    let (mut video, control) = match connected {
+    let (mut video, audio, control) = match connected {
         Ok(sockets) => sockets,
         Err(e) => {
             remove_jar(&serial);
@@ -331,6 +359,14 @@ pub fn start_cancellable(
     let video_shutdown = video.try_clone().map_err(|e| e.to_string())?;
     let control_shutdown = control.try_clone().map_err(|e| e.to_string())?;
     let mut writer = control.try_clone().map_err(|e| e.to_string())?;
+    let mut sockets = vec![
+        video_shutdown.try_clone().map_err(|e| e.to_string())?,
+        control_shutdown.try_clone().map_err(|e| e.to_string())?,
+    ];
+    let audio_enabled = audio.is_some();
+    if let Some(a) = &audio {
+        sockets.push(a.try_clone().map_err(|e| e.to_string())?);
+    }
 
     let handle = MirrorHandle {
         control: control_tx,
@@ -339,15 +375,23 @@ pub fn start_cancellable(
         session_gen: Arc::default(),
         session_frames: Arc::default(),
         hidden: Arc::default(),
+        muted: Arc::default(),
+        audio_enabled,
         stopping: Arc::default(),
-        sockets: vec![
-            video_shutdown.try_clone().map_err(|e| e.to_string())?,
-            control_shutdown.try_clone().map_err(|e| e.to_string())?,
-        ],
+        sockets,
         server,
         size: Arc::default(),
     };
     child_guard.armed = false;
+
+    if let Some(audio_sock) = audio {
+        let muted = handle.muted.clone();
+        let stopping = handle.stopping.clone();
+        let ev = events.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("mirror-audio-{serial}"))
+            .spawn(move || crate::audio::run_audio_stream(audio_sock, muted, stopping, ev));
+    }
 
     // Control writer.
     std::thread::spawn(move || {
@@ -457,13 +501,15 @@ fn video_loop(
     let mut session = (0, 0);
     let mut feed = Feed::default();
     let mut resets = 0;
+    let mut hidden_since: Option<std::time::Instant> = None;
     loop {
         match VideoUnit::read_from(&mut video).map_err(|e| e.to_string())? {
             VideoUnit::Session { width, height, .. } => {
-                // A new size restarts the encoder: a fresh decoder avoids stale state.
-                decoder = Some(H264Decoder::new(width, height)?);
+                // A new size restarts the encoder: a fresh decoder avoids stale state unless hidden & parked.
                 session = (width, height);
                 feed = Feed::default();
+                let parked = hidden_since.is_some_and(|t| t.elapsed() >= PARK_AFTER);
+                decoder = if parked { None } else { Some(H264Decoder::new(width, height)?) };
                 if let Ok(mut s) = sink.size.lock() {
                     *s = session;
                 }
@@ -476,9 +522,27 @@ fn video_loop(
                 }
             }
             VideoUnit::Packet { config, key_frame, data, .. } => {
+                let hidden = sink.hidden.load(Ordering::Acquire);
+                if hidden {
+                    let since = hidden_since.get_or_insert_with(std::time::Instant::now);
+                    if decoder.is_some() && since.elapsed() >= PARK_AFTER {
+                        decoder = None;
+                        feed.failed();
+                        let _ = events.send(MirrorEvent::Log("decoder parked while off-screen".into()));
+                    }
+                    if decoder.is_none() {
+                        feed.observe_while_parked(config, data);
+                        continue;
+                    }
+                } else {
+                    hidden_since = None;
+                }
                 let Some(unit) = feed.packet(config, key_frame, data) else { continue };
+                if decoder.is_none() && session.0 > 0 && session.1 > 0 {
+                    decoder = Some(H264Decoder::new(session.0, session.1)?);
+                }
                 let Some(active) = decoder.as_mut() else { continue };
-                match active.decode(&unit, !sink.hidden.load(Ordering::Acquire)) {
+                match active.decode(&unit, !hidden) {
                     Ok(decoded) => {
                         if decoded.decoded > 0 {
                             resets = 0;
@@ -596,10 +660,18 @@ impl Feed {
         }
     }
 
-    /// The decoder was rebuilt: wait for a key frame or a new config.
+    /// The decoder was rebuilt or parked: wait for a key frame or a new config.
     fn failed(&mut self) {
         self.need_key = true;
         self.fresh_config = false;
+    }
+
+    /// While the decoder is parked off-screen, keep the latest SPS/PPS config packet without decoding.
+    fn observe_while_parked(&mut self, config: bool, data: Vec<u8>) {
+        if config {
+            self.config = data;
+            self.fresh_config = true;
+        }
     }
 }
 
@@ -634,7 +706,12 @@ mod tests {
     fn main_display_args_stay_minimal() {
         let args = MirrorOptions { serial: "x".into(), max_size: 1600, ..Default::default() }.server_args(1);
         assert!(args.iter().any(|a| a == "max_size=1600"));
+        assert!(args.iter().any(|a| a == "audio=false"));
         assert!(!args.iter().any(|a| a.starts_with("new_display") || a.starts_with("flex")));
+
+        let with_audio = MirrorOptions { serial: "x".into(), audio: true, ..Default::default() }.server_args(1);
+        assert!(with_audio.iter().any(|a| a == "audio=true"));
+        assert!(with_audio.iter().any(|a| a == "audio_codec=raw"));
     }
 
     #[test]
@@ -660,6 +737,19 @@ mod tests {
         // A new config (encoder restarted by ResetVideo) also ends the wait.
         assert_eq!(feed.packet(true, false, vec![9]), None);
         assert_eq!(feed.packet(false, false, vec![6]), Some(vec![9, 6]));
+    }
+
+    #[test]
+    fn feed_caches_config_while_parked_and_resumes_on_keyframe() {
+        let mut feed = Feed::default();
+        feed.failed();
+        feed.observe_while_parked(true, vec![7, 8]);
+        feed.observe_while_parked(false, vec![9, 10]);
+        // Non-keyframe after wake still waits if fresh_config is consumed carefully:
+        assert_eq!(feed.packet(false, false, vec![11]), Some(vec![7, 8, 11]));
+        feed.failed();
+        assert_eq!(feed.packet(false, false, vec![12]), None);
+        assert_eq!(feed.packet(false, true, vec![13]), Some(vec![7, 8, 13]));
     }
 
     #[test]

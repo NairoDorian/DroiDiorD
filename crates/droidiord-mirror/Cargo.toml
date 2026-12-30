@@ -12,10 +12,12 @@ droidiord-core.workspace = true
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# Same version gpui-pre-windows already builds, so no second copy compiles.
-windows = { version = "0.62.2", features = [
+# Latest Windows bindings crate (shared with droidiord-core).
+windows = { version = "0.101.0", features = [
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_Threading",
 ] }
 
 [lints]

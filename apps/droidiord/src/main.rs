@@ -44,6 +44,21 @@ fn main() -> ExitCode {
             _ => ExitCode::FAILURE,
         };
     }
+    if args.iter().any(|a| a == "--mcp") {
+        portable::init();
+        let readonly = args.iter().any(|a| a == "--readonly");
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            eprintln!("could not start async runtime for MCP server");
+            return ExitCode::FAILURE;
+        };
+        return match rt.block_on(droidiord_core::mcp::serve_stdio(droidiord_core::mcp::McpConfig { readonly })) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("MCP server error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("--doctor") {
         portable::init();
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {

@@ -202,6 +202,28 @@ impl DroidApp {
             Err(e) => TransferState::Failed(e.to_string()),
         };
         let (serial, dir, name) = (t.serial.clone(), t.dir.clone(), t.name());
+        if matches!(t.state, TransferState::Done) && files::is_media_filename(&name) {
+            let remote = files::join(&dir, &name);
+            let mut sent_via_socket = false;
+            for w in self.app_windows.iter().filter(|w| w.serial == serial && w.live) {
+                let r = remote.clone();
+                if w.handle.update(cx, |view, _, _| view.scan_file(r)).is_ok() {
+                    sent_via_socket = true;
+                    break;
+                }
+            }
+            if !sent_via_socket && let Some(pane) = self.desk.panes.iter().find(|p| p.serial == serial && p.live) {
+                pane.view.read(cx).scan_file(remote.clone());
+                sent_via_socket = true;
+            }
+            if !sent_via_socket {
+                let s = serial.clone();
+                let r = remote;
+                self.core.spawn(async move {
+                    let _ = files::scan_media_file(&s, &r).await;
+                });
+            }
+        }
         if let TransferState::Failed(e) = &t.state {
             let message = format!("Could not copy {name} to the phone: {e}");
             self.error(window, cx, message);

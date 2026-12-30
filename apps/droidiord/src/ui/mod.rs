@@ -1,6 +1,7 @@
 //! The window layout: header, app menu, sidebar, tabs, log dock, modal.
 
 mod apps;
+mod audio;
 pub mod deskmode;
 mod desktop;
 pub mod feed;
@@ -73,6 +74,7 @@ impl Render for DroidApp {
             .on_action(cx.listener(Self::on_tab_apps))
             .on_action(cx.listener(Self::on_tab_files))
             .on_action(cx.listener(Self::on_tab_wall))
+            .on_action(cx.listener(Self::on_tab_audio))
             .on_action(cx.listener(Self::on_tab_settings))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.on_files_dropped(paths.paths().to_vec(), window, cx);
@@ -95,6 +97,7 @@ impl DroidApp {
             Tab::Apps => self.render_apps(window, cx).into_any_element(),
             Tab::Files => self.render_files(cx).into_any_element(),
             Tab::Wall => self.render_wall(window, cx).into_any_element(),
+            Tab::Audio => self.render_audio(window, cx).into_any_element(),
             Tab::Settings => self.render_settings(window, cx).into_any_element(),
         };
         let dock = self.render_log_dock(window, cx);
@@ -129,11 +132,18 @@ impl DroidApp {
             .and_then(|i| i.version.as_deref())
             .is_some_and(droidiord_core::system::below_security_floor);
 
+        let scrcpy_update = self.tools_update.as_ref().filter(|u| u.update_available && u.downloadable).cloned();
         let tools: AnyElement = if let Some((stage, percent)) = &self.download {
             h_flex()
                 .gap_2()
                 .child(chip(theme::sky(), format!("scrcpy: {stage} {percent}%")))
                 .child(div().w(px(110.0)).child(Progress::new("tools-progress").value(f32::from(*percent))))
+                .into_any_element()
+        } else if let Some((stage, percent)) = &self.sar_download {
+            h_flex()
+                .gap_2()
+                .child(chip(theme::purple(), format!("SAR: {stage} {percent}%")))
+                .child(div().w(px(100.0)).child(Progress::new("hdr-sar-progress").value(f32::from(*percent))))
                 .into_any_element()
         } else if scrcpy_missing || scrcpy_unsafe {
             Button::new("install-tools")
@@ -147,6 +157,28 @@ impl DroidApp {
                     "scrcpy is below 3.3.4 (CVE-2025-34449). Click to update."
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.install_tools(window, cx)))
+                .into_any_element()
+        } else if let Some(update) = scrcpy_update {
+            let cur = update.current.as_deref().unwrap_or("?").to_string();
+            let latest = update.latest.clone();
+            let custom_active = droidiord_core::scrcpy::custom_bin_dir().is_some();
+            Button::new("update-scrcpy-hdr")
+                .small()
+                .outline()
+                .icon(IconName::Download)
+                .label(format!("Update scrcpy ({cur} → {latest})"))
+                .tooltip(if custom_active {
+                    "Custom scrcpy path is active. Open Settings to switch back or update managed scrcpy."
+                } else {
+                    "Download & verify the latest official scrcpy + adb release."
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if custom_active {
+                        this.switch_tab(Tab::Settings, window, cx);
+                    } else {
+                        this.install_tools(window, cx);
+                    }
+                }))
                 .into_any_element()
         } else {
             let version = self
@@ -219,6 +251,24 @@ impl DroidApp {
                     ),
             )
             .children(self.render_header_device_pill(cx))
+            .when(self.mic_running || self.virtual_mic.active, |el| {
+                let label = if self.mic_running {
+                    self.virtual_mic.mic_name.clone().unwrap_or_else(|| "Mic live".into())
+                } else {
+                    self.virtual_mic.mic_name.clone().unwrap_or_else(|| "Virtual mic".into())
+                };
+                el.child(
+                    Button::new("hdr-mic-pill")
+                        .xsmall()
+                        .outline()
+                        .icon(IconName::Mic)
+                        .label(label)
+                        .tooltip("Open Audio / Mic tab (Ctrl+6)")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.switch_tab(Tab::Audio, window, cx);
+                        })),
+                )
+            })
             .child(
                 h_flex()
                     .flex_none()
@@ -510,6 +560,9 @@ impl DroidApp {
                     Some(chip(theme::amber(), active_transfers.to_string()).into_any_element())
                 }
                 Tab::Wall if online_count > 1 => Some(chip(p.text_dim, online_count.to_string()).into_any_element()),
+                Tab::Audio if self.mic_running || self.virtual_mic.active => {
+                    Some(status_dot(theme::emerald(), 6.0).into_any_element())
+                }
                 Tab::Settings if update_ready => Some(status_dot(p.accent, 6.0).into_any_element()),
                 _ => None,
             };

@@ -1,6 +1,6 @@
 //! Apps tab: the selected device's installed packages and what to do with them.
 
-use super::widgets::{card, chip, hint, section_heading};
+use super::widgets::{card, chip, hint, picker, section_heading, select_with_icon};
 use crate::app::DroidApp;
 use crate::theme;
 use droidiord_core::apps::InstalledApp;
@@ -189,11 +189,15 @@ impl DroidApp {
                                             .on_click(move |_, window, cx| {
                                                 let _ = w_run.update(cx, |app, cx| {
                                                     let Some(serial) = app.selected.clone() else { return };
+                                                    let uid = app.selected_user.get(&serial).copied();
                                                     let pkg = p2.clone();
                                                     app.run(
                                                         window,
                                                         cx,
-                                                        async move { droidiord_core::apps::launch(&serial, &pkg).await },
+                                                        async move {
+                                                            droidiord_core::apps::launch_for_user(&serial, uid, &pkg)
+                                                                .await
+                                                        },
                                                         |app, r, window, cx| {
                                                             if let Err(e) = r {
                                                                 app.error(window, cx, e.to_string());
@@ -210,12 +214,16 @@ impl DroidApp {
                                             .on_click(move |_, window, cx| {
                                                 let _ = w_stop.update(cx, |app, cx| {
                                                     let Some(serial) = app.selected.clone() else { return };
+                                                    let uid = app.selected_user.get(&serial).copied();
                                                     let pkg = p3.clone();
                                                     app.run(
                                                         window,
                                                         cx,
                                                         async move {
-                                                            droidiord_core::apps::force_stop(&serial, &pkg).await
+                                                            droidiord_core::apps::force_stop_for_user(
+                                                                &serial, uid, &pkg,
+                                                            )
+                                                            .await
                                                         },
                                                         move |app, r, window, cx| match r {
                                                             Ok(_) => app.info(window, cx, "Force-stopped."),
@@ -340,6 +348,24 @@ impl DroidApp {
             .unwrap_or_default();
         let loaded = self.device_apps.contains_key(&serial);
         let count = apps.len();
+        let profile_picker = self.device_users.get(&serial).filter(|u| u.len() > 1).map(|users| {
+            let options: Vec<(String, String)> = users
+                .iter()
+                .map(|u| {
+                    let tag = if u.is_work { " [Work]" } else { "" };
+                    (format!("{} ({}){tag}", u.name, u.id), u.id.to_string())
+                })
+                .collect();
+            let current = self.selected_user.get(&serial).copied().unwrap_or(0).to_string();
+            let pick_serial = serial.clone();
+            let on_pick = picker(cx, move |app, val, window, cx| {
+                if let Ok(uid) = val.parse::<u32>() {
+                    app.selected_user.insert(pick_serial.clone(), uid);
+                    app.load_apps(&pick_serial, true, window, cx);
+                }
+            });
+            select_with_icon("apps-user", IconName::Users, options, &current, "Profile", !online, on_pick)
+        });
 
         let toolbar = h_flex()
             .gap_2()
@@ -353,6 +379,7 @@ impl DroidApp {
                         .cleanable(true),
                 ),
             )
+            .children(profile_picker)
             .child(Switch::new("apps-system").label("System apps").checked(self.apps_include_system).on_change(
                 cx.listener(|this, v: &bool, _, cx| {
                     this.apps_include_system = *v;
